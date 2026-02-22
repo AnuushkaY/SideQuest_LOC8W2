@@ -27,6 +27,11 @@ import GitHubRepo from "./pages/student/GitHubRepo";
 import MyQR from "./pages/student/MyQR";
 import Notifications from "./pages/student/Notifications";
 import FaceVerify from "./pages/student/FaceVerify";
+import GrievanceSupport from "./pages/student/GrievanceSupport";
+import LinkedInPostPage from "./pages/student/LinkedInPost";
+
+// ── Admin sub-pages ──
+import AdminQRMonitor from "./pages/AdminQRMonitor";
 
 const queryClient = new QueryClient();
 
@@ -96,6 +101,22 @@ const App = () => (
                 </ProtectedRoute>
               }
             />
+            <Route
+              path="/student/grievance"
+              element={
+                <ProtectedRoute allowedRoles={["student"]}>
+                  <GrievanceSupport />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/student/linkedin"
+              element={
+                <ProtectedRoute allowedRoles={["student"]}>
+                  <LinkedInPostPage />
+                </ProtectedRoute>
+              }
+            />
 
             {/* ── Judge Routes ── */}
             <Route
@@ -129,6 +150,14 @@ const App = () => (
               element={
                 <ProtectedRoute allowedRoles={["admin"]}>
                   <HackathonDetail />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/admin/qr-monitor"
+              element={
+                <ProtectedRoute allowedRoles={["admin"]}>
+                  <AdminQRMonitor />
                 </ProtectedRoute>
               }
             />

@@ -4,6 +4,10 @@ import { useAuth, UserRole } from "@/context/AuthContext";
 import { motion } from "framer-motion";
 import { Eye, EyeOff, Loader2 } from "lucide-react";
 
+// ── Fix 1: Validation helpers ──
+const EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+const PHONE_REGEX = /^\d{10}$/;
+
 export default function Auth() {
   const location = useLocation();
   const isSignup = location.pathname.includes("signup");
@@ -14,10 +18,27 @@ export default function Auth() {
 
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
+  const [phone, setPhone] = useState("");
   const [password, setPassword] = useState("");
   const [showPw, setShowPw] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+
+  // Real-time validation state
+  const [touched, setTouched] = useState<Record<string, boolean>>({});
+  const getFieldError = (field: string): string => {
+    if (!touched[field]) return "";
+    switch (field) {
+      case "name": return !name.trim() ? "Name is required" : "";
+      case "email": return !email.trim() ? "Email is required" : !EMAIL_REGEX.test(email) ? "Invalid email format" : "";
+      case "phone": return phone.trim() && !PHONE_REGEX.test(phone) ? "Must be exactly 10 digits" : "";
+      case "password":
+        if (!password) return "Password is required";
+        if (password.length < 6) return "Must be at least 6 characters";
+        return "";
+      default: return "";
+    }
+  };
 
   const dashboardPath = role === "admin" ? "/admin" : role === "judge" ? "/judge" : "/student";
 
@@ -25,15 +46,31 @@ export default function Auth() {
     e.preventDefault();
     setLoading(true);
     setError("");
+
+    // Frontend validation
+    if (isSignup) {
+      if (!name.trim()) { setError("Name is required"); setLoading(false); return; }
+      if (!EMAIL_REGEX.test(email)) { setError("Invalid email format"); setLoading(false); return; }
+      if (password.length < 6) { setError("Password must be at least 6 characters"); setLoading(false); return; }
+      if (phone.trim() && !PHONE_REGEX.test(phone)) { setError("Phone must be 10 digits"); setLoading(false); return; }
+    }
+
     try {
       if (isSignup) {
-        await signup({ email, password, name, role });
+        await signup({ email: email.trim(), password, name: name.trim(), role, phone_number: phone.trim() || undefined });
       } else {
-        await login(email, password, role);
+        await login(email.trim(), password, role);
       }
       navigate(dashboardPath);
     } catch (err: any) {
-      setError(err.message || "Something went wrong");
+      // Parse structured error messages from backend
+      try {
+        const parsed = JSON.parse(err.message);
+        const msgs = Object.values(parsed).flat().join(". ");
+        setError(msgs);
+      } catch {
+        setError(err.message || "Something went wrong");
+      }
     } finally {
       setLoading(false);
     }
@@ -66,9 +103,11 @@ export default function Auth() {
                 required
                 value={name}
                 onChange={(e) => setName(e.target.value)}
+                onBlur={() => setTouched((t) => ({ ...t, name: true }))}
                 className="w-full rounded-lg border border-border bg-secondary/50 px-4 py-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
                 placeholder="John Doe"
               />
+              {getFieldError("name") && <p className="mt-1 text-xs text-destructive">{getFieldError("name")}</p>}
             </div>
           )}
           <div>
@@ -78,10 +117,28 @@ export default function Auth() {
               required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
+              onBlur={() => setTouched((t) => ({ ...t, email: true }))}
               className="w-full rounded-lg border border-border bg-secondary/50 px-4 py-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
               placeholder="you@example.com"
             />
+            {getFieldError("email") && <p className="mt-1 text-xs text-destructive">{getFieldError("email")}</p>}
           </div>
+          {/* Fix 1: Phone number field (signup only) */}
+          {isSignup && (
+            <div>
+              <label className="mb-1.5 block text-sm font-medium">Phone Number <span className="text-muted-foreground text-xs">(optional)</span></label>
+              <input
+                type="tel"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value.replace(/\D/g, "").slice(0, 10))}
+                onBlur={() => setTouched((t) => ({ ...t, phone: true }))}
+                className="w-full rounded-lg border border-border bg-secondary/50 px-4 py-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                placeholder="9876543210"
+              />
+              {getFieldError("phone") && <p className="mt-1 text-xs text-destructive">{getFieldError("phone")}</p>}
+              {phone && PHONE_REGEX.test(phone) && <p className="mt-1 text-xs text-success">✓ Valid phone number</p>}
+            </div>
+          )}
           <div>
             <label className="mb-1.5 block text-sm font-medium">Password</label>
             <div className="relative">
@@ -90,6 +147,7 @@ export default function Auth() {
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
+                onBlur={() => setTouched((t) => ({ ...t, password: true }))}
                 className="w-full rounded-lg border border-border bg-secondary/50 px-4 py-2.5 pr-10 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
                 placeholder="••••••••"
               />
@@ -97,6 +155,8 @@ export default function Auth() {
                 {showPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
               </button>
             </div>
+            {getFieldError("password") && <p className="mt-1 text-xs text-destructive">{getFieldError("password")}</p>}
+            {isSignup && password.length >= 6 && <p className="mt-1 text-xs text-success">✓ Strong enough</p>}
           </div>
           <button
             type="submit"

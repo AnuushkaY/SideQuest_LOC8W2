@@ -1,7 +1,7 @@
 // =============================================================================
-// storage.ts — Centralized localStorage data layer
+// storage.ts — Centralized localStorage data layer (v2 — multi-hackathon patch)
 // All hackathon data (except auth) flows through these helpers.
-// Each key is namespaced to avoid collisions.
+// Schema is backward-compatible — migration runs automatically on first read.
 // =============================================================================
 
 /* ─── Type Definitions ─── */
@@ -18,12 +18,12 @@ export interface Hackathon {
     rounds: Round[];
     status: "Open" | "Ongoing" | "Completed" | "Coming Soon";
     theme: string;
-    date: string;        // formatted date string for display
+    date: string;
     teams: number;
     desc: string;
     rules: string;
     criteria: EvalCriteria[];
-    aiWeight: number;    // 0-100, judge weight = 100 - aiWeight
+    aiWeight: number;
 }
 
 export interface Round {
@@ -41,18 +41,55 @@ export interface EvalCriteria {
     weight: number;
 }
 
+// NEW: per team-member detail + individual verification
+export interface TeamMember {
+    name: string;
+    email: string;                // Feature 3: teammate email for cross-linking
+    phone: string;
+    college: string;
+    faceEncoding: string | null;   // base64 JPEG for face comparison
+    verificationStatus: boolean;
+}
+
+// Feature 2: Grievance system
+export interface Grievance {
+    id: string;
+    userEmail: string;
+    userName: string;
+    hackathonId: string;
+    hackathonName: string;
+    title: string;
+    description: string;
+    category: "Registration" | "PPT" | "Verification" | "Technical" | "Other";
+    status: "Open" | "In Progress" | "Resolved";
+    response: string | null;     // admin response
+    createdAt: string;
+    updatedAt: string;
+}
+
+// Feature 4: cached LinkedIn post
+export interface LinkedInPost {
+    userEmail: string;
+    hackathonId: string;
+    content: string;
+    generatedAt: string;
+}
+
 export interface Registration {
     id: string;
     userName: string;
     userEmail: string;
     teamName: string;
+    // memberNames kept for backward compat — migrated to members[] on read
     memberNames: string[];
+    // NEW: rich member objects (replaces memberNames for new registrations)
+    members: TeamMember[];
     hackathonId: string;
     hackathonName: string;
     timestamp: string;
     status: "In Process" | "Shortlisted" | "Rejected" | "Verified";
-    faceImage: string | null;   // base64 data URL
-    qrTokenUsed: boolean;       // registration QR burned?
+    faceImage: string | null;
+    qrTokenUsed: boolean;
 }
 
 export interface GitHubSubmission {
@@ -68,7 +105,21 @@ export interface PPTSubmission {
     roundId: string;
     name: string;
     link: string;
+    pdfBase64: string | null;   // base64 encoded PDF file data
+    pdfFileName: string | null; // original file name
     submittedAt: string;
+}
+
+// Fix 2: QR scan log for admin monitoring
+export interface QRScanLog {
+    id: string;
+    hackathonId: string;
+    userEmail: string;
+    teamName: string;
+    tokenType: "registration" | "breakfast" | "lunch" | "dinner";
+    tokenHash: string;
+    result: "valid" | "invalid" | "duplicate" | "expired";
+    scannedAt: string;
 }
 
 export interface QRToken {
@@ -76,8 +127,8 @@ export interface QRToken {
     hackathonId: string;
     userEmail: string;
     type: "registration" | "breakfast" | "lunch" | "dinner";
-    day: number;          // 1, 2, 3 (day of hackathon)
-    token: string;        // SHA-256 hash
+    day: number;
+    token: string;
     used: boolean;
     createdAt: string;
 }
@@ -97,6 +148,7 @@ export interface Ticket {
     status: "Open" | "In Progress" | "Resolved";
     studentName: string;
     studentEmail: string;
+    hackathonId: string;   // NEW — defaults to "global" for old tickets
     messages: TicketMessage[];
     createdAt: string;
 }
@@ -112,10 +164,13 @@ export interface JudgeAssignment {
     judgeEmail: string;
     judgeName: string;
     teamName: string;
-    teamId: string;        // registration id
+    teamId: string;
     pptLink: string | null;
     pptName: string | null;
     githubUrl: string | null;
+    // NEW: actual fetched content for AI
+    repoContent: string | null;
+    pptContent: string | null;
     aiScore: number | null;
     aiSummary: string | null;
     aiStrengths: string | null;
@@ -133,6 +188,37 @@ export interface ProjectSnapshot {
     cachedAt: string;
 }
 
+// NEW: named judge stored per hackathon
+export interface Judge {
+    id: string;
+    name: string;
+    email: string;
+    hackathonId: string;
+}
+
+// NEW: cached AI evaluation (keyed by submissionId = `${hackathonId}_${teamId}`)
+export interface AiEvaluation {
+    submissionId: string;
+    score: number;
+    summary: string;
+    strengths: string;
+    weaknesses: string;
+    cachedAt: string;
+    repoFetched: boolean;
+    contentSource: "readme" | "title_guess" | "blocked";
+}
+
+// NEW: simulated external hackathon (Unstop-style)
+export interface ExternalHackathon {
+    id: string;
+    name: string;
+    organizer: string;
+    prizePool: string;
+    deadline: string;
+    url: string;
+    theme: string;
+}
+
 /* ─── Storage Keys ─── */
 const KEYS = {
     HACKATHONS: "sq_hackathons",
@@ -144,37 +230,67 @@ const KEYS = {
     TICKETS: "sq_tickets",
     JUDGE_ASSIGNMENTS: "sq_judge_assignments",
     PROJECT_SNAPSHOTS: "sq_project_snapshots",
+    JUDGES: "sq_judges",           // NEW
+    AI_CACHE: "sq_ai_cache",         // NEW
+    EXTERNAL_HACKATHONS: "sq_external_hackathons", // NEW
+    QR_SCAN_LOGS: "sq_qr_scan_logs",     // Fix 2
+    GRIEVANCES: "sq_grievances",          // Feature 2
+    LINKEDIN_POSTS: "sq_linkedin_posts",      // Feature 4
 } as const;
 
-/* ─── Generic Helpers ─── */
+/* ─── Generic Safe Helpers ─── */
 
-/** Safely read a JSON array from localStorage */
+/** Safely read a JSON array — never crashes */
 function readArray<T>(key: string): T[] {
     try {
         const raw = localStorage.getItem(key);
         if (!raw) return [];
-        return JSON.parse(raw) as T[];
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? (parsed as T[]) : [];
     } catch {
         return [];
     }
 }
 
-/** Write a JSON array to localStorage */
+/** Safely read a JSON object — never crashes */
+function readObject<T extends object>(key: string): T {
+    try {
+        const raw = localStorage.getItem(key);
+        if (!raw) return {} as T;
+        const parsed = JSON.parse(raw);
+        return (typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}) as T;
+    } catch {
+        return {} as T;
+    }
+}
+
+/** Write a JSON array */
 function writeArray<T>(key: string, data: T[]): void {
-    localStorage.setItem(key, JSON.stringify(data));
+    try {
+        localStorage.setItem(key, JSON.stringify(data));
+    } catch (e) {
+        console.warn("localStorage write failed:", e);
+    }
+}
+
+/** Write a JSON object */
+function writeObject<T>(key: string, data: T): void {
+    try {
+        localStorage.setItem(key, JSON.stringify(data));
+    } catch (e) {
+        console.warn("localStorage write failed:", e);
+    }
 }
 
 /* ================================================================
    HACKATHONS
    ================================================================ */
 
-/** Get all hackathons (admin-created) */
 export function getHackathons(): Hackathon[] {
-    // Also migrate any old-format hackathons from "global_hackathons"
+    // Migrate legacy "global_hackathons" format
     const legacy = readArray<any>("global_hackathons");
     const current = readArray<Hackathon>(KEYS.HACKATHONS);
     if (legacy.length > 0 && current.length === 0) {
-        // One-time migration from old format
         const migrated: Hackathon[] = legacy.map((h: any) => ({
             id: h.id || crypto.randomUUID().slice(0, 8),
             name: h.name || "Unnamed",
@@ -184,15 +300,15 @@ export function getHackathons(): Hackathon[] {
             registrationDeadline: h.registrationDeadline || "",
             minTeamSize: h.minTeamSize || "2",
             maxTeamSize: h.maxTeamSize || "5",
-            rounds: [],
+            rounds: h.rounds || [],
             status: h.status || "Open",
             theme: h.theme || "General",
             date: h.date || "",
             teams: h.teams || 0,
             desc: h.desc || h.description || "",
             rules: h.rules || "",
-            criteria: [],
-            aiWeight: 50,
+            criteria: h.criteria || [],
+            aiWeight: h.aiWeight ?? 50,
         }));
         writeArray(KEYS.HACKATHONS, migrated);
         return migrated;
@@ -200,16 +316,13 @@ export function getHackathons(): Hackathon[] {
     return current;
 }
 
-/** Create a new hackathon */
 export function createHackathon(hackathon: Hackathon): void {
     const all = getHackathons();
     all.unshift(hackathon);
     writeArray(KEYS.HACKATHONS, all);
-    // Also write to legacy key so Hackathons.tsx picks it up
     localStorage.setItem("global_hackathons", JSON.stringify(all));
 }
 
-/** Update an existing hackathon by ID */
 export function updateHackathon(id: string, updates: Partial<Hackathon>): void {
     const all = getHackathons();
     const idx = all.findIndex((h) => h.id === id);
@@ -220,46 +333,146 @@ export function updateHackathon(id: string, updates: Partial<Hackathon>): void {
     }
 }
 
-/** Get a single hackathon by ID */
 export function getHackathon(id: string): Hackathon | undefined {
     return getHackathons().find((h) => h.id === id);
+}
+
+/** NEW: Delete hackathon and all its related data */
+export function deleteHackathon(id: string): void {
+    // Remove hackathon
+    const hackathons = getHackathons().filter((h) => h.id !== id);
+    writeArray(KEYS.HACKATHONS, hackathons);
+    localStorage.setItem("global_hackathons", JSON.stringify(hackathons));
+
+    // Remove registrations for this hackathon
+    const regs = readArray<Registration>(KEYS.REGISTRATIONS).filter((r) => r.hackathonId !== id);
+    writeArray(KEYS.REGISTRATIONS, regs);
+
+    // Remove judge assignments
+    const ja = readArray<JudgeAssignment>(KEYS.JUDGE_ASSIGNMENTS).filter((a) => a.hackathonId !== id);
+    writeArray(KEYS.JUDGE_ASSIGNMENTS, ja);
+
+    // Remove notifications
+    const notifs = readArray<Notification>(KEYS.NOTIFICATIONS).filter((n) => n.hackathonId !== id);
+    writeArray(KEYS.NOTIFICATIONS, notifs);
+
+    // Remove QR tokens
+    const qr = readArray<QRToken>(KEYS.QR_TOKENS).filter((t) => t.hackathonId !== id);
+    writeArray(KEYS.QR_TOKENS, qr);
+
+    // Remove project snapshots
+    const snaps = readArray<ProjectSnapshot>(KEYS.PROJECT_SNAPSHOTS).filter((s) => s.hackathonId !== id);
+    writeArray(KEYS.PROJECT_SNAPSHOTS, snaps);
+
+    // Remove tickets for this hackathon
+    const tickets = readArray<Ticket>(KEYS.TICKETS).filter((t) => t.hackathonId !== id);
+    writeArray(KEYS.TICKETS, tickets);
+
+    // Remove AI cache for this hackathon
+    const cache = readArray<AiEvaluation>(KEYS.AI_CACHE).filter((c) => !c.submissionId.startsWith(id + "_"));
+    writeArray(KEYS.AI_CACHE, cache);
+
+    // Remove judges for this hackathon
+    const judgesObj = readObject<Record<string, Judge[]>>(KEYS.JUDGES);
+    delete judgesObj[id];
+    writeObject(KEYS.JUDGES, judgesObj);
 }
 
 /* ================================================================
    REGISTRATIONS
    ================================================================ */
 
-export function getRegistrations(hackathonId?: string): Registration[] {
-    const all = readArray<Registration>(KEYS.REGISTRATIONS);
-    // Also migrate old "user_registrations" format
-    const legacy = readArray<any>("user_registrations");
-    if (legacy.length > 0 && all.length === 0) {
-        const migrated: Registration[] = legacy.map((r: any) => ({
-            id: crypto.randomUUID().slice(0, 8),
-            userName: r.userName || "",
-            userEmail: r.userEmail || "",
-            teamName: r.teamName || "",
-            memberNames: r.memberNames || [],
-            hackathonId: r.hackathonId || "",
-            hackathonName: r.hackathonName || "",
-            timestamp: r.timestamp || new Date().toISOString(),
-            status: "In Process" as const,
-            faceImage: null,
-            qrTokenUsed: false,
+/** Migrate old memberNames[] → members[] with TeamMember objects */
+function migrateRegistration(r: any): Registration {
+    const members: TeamMember[] = r.members && Array.isArray(r.members)
+        ? r.members.map((m: any) => ({
+            name: m.name || m || "",
+            phone: m.phone || "",
+            college: m.college || "",
+            faceEncoding: m.faceEncoding || null,
+            verificationStatus: m.verificationStatus || false,
+        }))
+        : (r.memberNames || []).map((name: string) => ({
+            name,
+            phone: "",
+            college: "",
+            faceEncoding: null,
+            verificationStatus: false,
         }));
+
+    return {
+        id: r.id || crypto.randomUUID().slice(0, 8),
+        userName: r.userName || "",
+        userEmail: r.userEmail || "",
+        teamName: r.teamName || "",
+        memberNames: r.memberNames || [],
+        members,
+        hackathonId: r.hackathonId || "",
+        hackathonName: r.hackathonName || "",
+        timestamp: r.timestamp || new Date().toISOString(),
+        status: r.status || "In Process",
+        faceImage: r.faceImage || null,
+        qrTokenUsed: r.qrTokenUsed || false,
+    };
+}
+
+export function getRegistrations(hackathonId?: string): Registration[] {
+    // Migrate legacy single-format
+    const legacySingle = readArray<any>("user_registrations");
+    const current = readArray<any>(KEYS.REGISTRATIONS);
+
+    if (legacySingle.length > 0 && current.length === 0) {
+        const migrated = legacySingle.map(migrateRegistration);
         writeArray(KEYS.REGISTRATIONS, migrated);
     }
-    const result = readArray<Registration>(KEYS.REGISTRATIONS);
+
+    const result = readArray<any>(KEYS.REGISTRATIONS).map(migrateRegistration);
     if (hackathonId) return result.filter((r) => r.hackathonId === hackathonId);
     return result;
 }
 
-/** Add a new registration */
+/** Get ALL registrations for a specific user (multi-hackathon support)
+ *  Feature 3: Also finds registrations where user is listed as a team member by email */
+export function getUserRegistrations(userEmail: string): Registration[] {
+    const all = getRegistrations();
+    const directRegs = all.filter((r) => r.userEmail === userEmail);
+    // Cross-link: find registrations where this user's email appears in members[].email
+    const memberRegs = all.filter(
+        (r) => r.userEmail !== userEmail &&
+            r.members?.some((m) => m.email === userEmail) &&
+            !directRegs.some((dr) => dr.hackathonId === r.hackathonId)
+    );
+    return [...directRegs, ...memberRegs];
+}
+
+/** Find registration for specific user + hackathon (Fix 1: also checks member emails) */
+export function findRegistration(userEmail: string, hackathonId: string): Registration | undefined {
+    const all = getRegistrations();
+    // Direct match first
+    const direct = all.find((r) => r.userEmail === userEmail && r.hackathonId === hackathonId);
+    if (direct) return direct;
+    // Cross-link: user may be a team member
+    return all.find(
+        (r) => r.hackathonId === hackathonId && r.members?.some((m) => m.email === userEmail)
+    );
+}
+
+/** Find the FIRST registration for a user (Fix 1: also checks member emails) */
+export function findUserRegistration(userEmail: string): Registration | undefined {
+    const all = getRegistrations();
+    const direct = all.find((r) => r.userEmail === userEmail);
+    if (direct) return direct;
+    return all.find((r) => r.members?.some((m) => m.email === userEmail));
+}
+
 export function addRegistration(reg: Registration): void {
     const all = readArray<Registration>(KEYS.REGISTRATIONS);
+    // Fix 6: prevent duplicate registration for same user + hackathon
+    const exists = all.some((r) => r.userEmail === reg.userEmail && r.hackathonId === reg.hackathonId);
+    if (exists) return;
     all.push(reg);
     writeArray(KEYS.REGISTRATIONS, all);
-    // Also update legacy key for backward compatibility
+    // Update legacy key
     const legacy = readArray<any>("user_registrations");
     legacy.push({
         userName: reg.userName,
@@ -270,14 +483,13 @@ export function addRegistration(reg: Registration): void {
         timestamp: reg.timestamp,
     });
     localStorage.setItem("user_registrations", JSON.stringify(legacy));
-    // Increment team count on the hackathon
+    // Increment team count
     const h = getHackathon(reg.hackathonId);
     if (h) updateHackathon(h.id, { teams: (h.teams || 0) + 1 });
 }
 
-/** Update a registration (e.g. status change, face image) */
 export function updateRegistration(id: string, updates: Partial<Registration>): void {
-    const all = readArray<Registration>(KEYS.REGISTRATIONS);
+    const all = readArray<any>(KEYS.REGISTRATIONS).map(migrateRegistration);
     const idx = all.findIndex((r) => r.id === id);
     if (idx !== -1) {
         all[idx] = { ...all[idx], ...updates };
@@ -285,16 +497,69 @@ export function updateRegistration(id: string, updates: Partial<Registration>): 
     }
 }
 
-/** Find registration for a specific user + hackathon */
-export function findRegistration(userEmail: string, hackathonId: string): Registration | undefined {
-    return getRegistrations().find(
-        (r) => r.userEmail === userEmail && r.hackathonId === hackathonId
-    );
+/** NEW: Update a single team member's verification status */
+export function updateMemberVerification(
+    regId: string,
+    memberIdx: number,
+    verificationStatus: boolean,
+    faceEncoding?: string | null
+): void {
+    const all = readArray<any>(KEYS.REGISTRATIONS).map(migrateRegistration);
+    const regIdx = all.findIndex((r) => r.id === regId);
+    if (regIdx !== -1) {
+        const reg = all[regIdx];
+        if (reg.members && reg.members[memberIdx] !== undefined) {
+            reg.members[memberIdx] = {
+                ...reg.members[memberIdx],
+                verificationStatus,
+                ...(faceEncoding !== undefined ? { faceEncoding } : {}),
+            };
+            // If ALL members verified → mark team as Verified
+            const allVerified = reg.members.every((m: TeamMember) => m.verificationStatus);
+            if (allVerified) reg.status = "Verified";
+            all[regIdx] = reg;
+            writeArray(KEYS.REGISTRATIONS, all);
+        }
+    }
 }
 
-/** Find any registration by user email */
-export function findUserRegistration(userEmail: string): Registration | undefined {
-    return getRegistrations().find((r) => r.userEmail === userEmail);
+/** Fix 2: Remove a team member by index (only creator can call). Cannot remove self (idx 0). */
+export function removeTeamMember(regId: string, memberIdx: number): boolean {
+    if (memberIdx <= 0) return false; // Cannot remove creator (member 0)
+    const all = readArray<any>(KEYS.REGISTRATIONS).map(migrateRegistration);
+    const regIdx = all.findIndex((r) => r.id === regId);
+    if (regIdx === -1) return false;
+    const reg = all[regIdx];
+    if (!reg.members || memberIdx >= reg.members.length) return false;
+    reg.members.splice(memberIdx, 1);
+    reg.memberNames = reg.members.map((m: TeamMember) => m.name);
+    all[regIdx] = reg;
+    writeArray(KEYS.REGISTRATIONS, all);
+    return true;
+}
+
+/** Fix 2: Update a team member's editable fields */
+export function updateTeamMember(regId: string, memberIdx: number, updates: Partial<TeamMember>): void {
+    const all = readArray<any>(KEYS.REGISTRATIONS).map(migrateRegistration);
+    const regIdx = all.findIndex((r) => r.id === regId);
+    if (regIdx === -1) return;
+    const reg = all[regIdx];
+    if (!reg.members || memberIdx >= reg.members.length) return;
+    reg.members[memberIdx] = { ...reg.members[memberIdx], ...updates };
+    reg.memberNames = reg.members.map((m: TeamMember) => m.name);
+    all[regIdx] = reg;
+    writeArray(KEYS.REGISTRATIONS, all);
+}
+
+/** Fix 5: Lock entry QR — sets qrTokenUsed=true. Returns false if already locked (duplicate). */
+export function lockEntryQR(regId: string): boolean {
+    const all = readArray<any>(KEYS.REGISTRATIONS).map(migrateRegistration);
+    const regIdx = all.findIndex((r) => r.id === regId);
+    if (regIdx === -1) return false;
+    if (all[regIdx].qrTokenUsed) return false; // Already scanned — duplicate
+    all[regIdx].qrTokenUsed = true;
+    writeArray(KEYS.REGISTRATIONS, all);
+    return true;
 }
 
 /* ================================================================
@@ -307,7 +572,6 @@ export function getGitHubSubmission(userEmail: string, hackathonId: string): Git
     );
 }
 
-/** Get all github submissions for a hackathon */
 export function getGitHubSubmissions(hackathonId?: string): GitHubSubmission[] {
     const all = readArray<GitHubSubmission>(KEYS.GITHUB_SUBMISSIONS);
     if (hackathonId) return all.filter((s) => s.hackathonId === hackathonId);
@@ -319,11 +583,7 @@ export function setGitHubSubmission(sub: GitHubSubmission): void {
     const idx = all.findIndex(
         (s) => s.userEmail === sub.userEmail && s.hackathonId === sub.hackathonId
     );
-    if (idx !== -1) {
-        all[idx] = sub;
-    } else {
-        all.push(sub);
-    }
+    if (idx !== -1) { all[idx] = sub; } else { all.push(sub); }
     writeArray(KEYS.GITHUB_SUBMISSIONS, all);
 }
 
@@ -346,16 +606,9 @@ export function getAllPPTSubmissions(hackathonId?: string): PPTSubmission[] {
 export function setPPTSubmission(sub: PPTSubmission): void {
     const all = readArray<PPTSubmission>(KEYS.PPT_SUBMISSIONS);
     const idx = all.findIndex(
-        (s) =>
-            s.userEmail === sub.userEmail &&
-            s.hackathonId === sub.hackathonId &&
-            s.roundId === sub.roundId
+        (s) => s.userEmail === sub.userEmail && s.hackathonId === sub.hackathonId && s.roundId === sub.roundId
     );
-    if (idx !== -1) {
-        all[idx] = sub;
-    } else {
-        all.push(sub);
-    }
+    if (idx !== -1) { all[idx] = sub; } else { all.push(sub); }
     writeArray(KEYS.PPT_SUBMISSIONS, all);
 }
 
@@ -384,7 +637,6 @@ export function markQRUsed(tokenId: string): void {
     }
 }
 
-/** Find a QR token by its hash value */
 export function findQRByToken(tokenHash: string): QRToken | undefined {
     return readArray<QRToken>(KEYS.QR_TOKENS).find((t) => t.token === tokenHash);
 }
@@ -409,10 +661,27 @@ export function addNotification(notification: Notification): void {
    TICKETS (Helpline)
    ================================================================ */
 
-export function getTickets(studentEmail?: string): Ticket[] {
-    const all = readArray<Ticket>(KEYS.TICKETS);
-    if (studentEmail) return all.filter((t) => t.studentEmail === studentEmail);
-    return all;
+/** Migrate ticket: add hackathonId if missing */
+function migrateTicket(t: any): Ticket {
+    return {
+        id: t.id || crypto.randomUUID().slice(0, 8),
+        subject: t.subject || "",
+        category: t.category || "Other",
+        status: t.status || "Open",
+        studentName: t.studentName || "",
+        studentEmail: t.studentEmail || "",
+        hackathonId: t.hackathonId || "global",  // NEW field migration
+        messages: Array.isArray(t.messages) ? t.messages : [],
+        createdAt: t.createdAt || new Date().toISOString(),
+    };
+}
+
+export function getTickets(studentEmail?: string, hackathonId?: string): Ticket[] {
+    const all = readArray<any>(KEYS.TICKETS).map(migrateTicket);
+    let result = all;
+    if (studentEmail) result = result.filter((t) => t.studentEmail === studentEmail);
+    if (hackathonId && hackathonId !== "all") result = result.filter((t) => t.hackathonId === hackathonId || t.hackathonId === "global");
+    return result;
 }
 
 export function createTicket(ticket: Ticket): void {
@@ -422,7 +691,7 @@ export function createTicket(ticket: Ticket): void {
 }
 
 export function updateTicket(ticketId: string, updates: Partial<Ticket>): void {
-    const all = readArray<Ticket>(KEYS.TICKETS);
+    const all = readArray<any>(KEYS.TICKETS).map(migrateTicket);
     const idx = all.findIndex((t) => t.id === ticketId);
     if (idx !== -1) {
         all[idx] = { ...all[idx], ...updates };
@@ -431,7 +700,7 @@ export function updateTicket(ticketId: string, updates: Partial<Ticket>): void {
 }
 
 export function addTicketMessage(ticketId: string, msg: TicketMessage): void {
-    const all = readArray<Ticket>(KEYS.TICKETS);
+    const all = readArray<any>(KEYS.TICKETS).map(migrateTicket);
     const idx = all.findIndex((t) => t.id === ticketId);
     if (idx !== -1) {
         all[idx].messages.push(msg);
@@ -444,7 +713,11 @@ export function addTicketMessage(ticketId: string, msg: TicketMessage): void {
    ================================================================ */
 
 export function getJudgeAssignments(judgeEmail?: string, hackathonId?: string): JudgeAssignment[] {
-    let all = readArray<JudgeAssignment>(KEYS.JUDGE_ASSIGNMENTS);
+    let all = readArray<JudgeAssignment>(KEYS.JUDGE_ASSIGNMENTS).map((a) => ({
+        repoContent: null,
+        pptContent: null,
+        ...a,
+    }));
     if (judgeEmail) all = all.filter((a) => a.judgeEmail === judgeEmail);
     if (hackathonId) all = all.filter((a) => a.hackathonId === hackathonId);
     return all;
@@ -452,7 +725,7 @@ export function getJudgeAssignments(judgeEmail?: string, hackathonId?: string): 
 
 export function addJudgeAssignment(assignment: JudgeAssignment): void {
     const all = readArray<JudgeAssignment>(KEYS.JUDGE_ASSIGNMENTS);
-    all.push(assignment);
+    all.push({ repoContent: null, pptContent: null, ...assignment });
     writeArray(KEYS.JUDGE_ASSIGNMENTS, all);
 }
 
@@ -470,7 +743,7 @@ export function updateJudgeAssignment(
 }
 
 /* ================================================================
-   PROJECT SNAPSHOTS (cached LLM summaries)
+   PROJECT SNAPSHOTS
    ================================================================ */
 
 export function getProjectSnapshot(teamId: string, hackathonId: string): ProjectSnapshot | undefined {
@@ -484,16 +757,248 @@ export function saveProjectSnapshot(snapshot: ProjectSnapshot): void {
     const idx = all.findIndex(
         (s) => s.teamId === snapshot.teamId && s.hackathonId === snapshot.hackathonId
     );
-    if (idx !== -1) {
-        all[idx] = snapshot;
-    } else {
-        all.push(snapshot);
-    }
+    if (idx !== -1) { all[idx] = snapshot; } else { all.push(snapshot); }
     writeArray(KEYS.PROJECT_SNAPSHOTS, all);
 }
 
 /* ================================================================
-   UTILITY: Generate SHA-256 hash (for QR tokens)
+   JUDGES (per hackathon) — NEW
+   ================================================================ */
+
+export function getJudges(hackathonId: string): Judge[] {
+    const all = readObject<Record<string, Judge[]>>(KEYS.JUDGES);
+    return all[hackathonId] || [];
+}
+
+export function addJudge(hackathonId: string, judge: Judge): void {
+    const all = readObject<Record<string, Judge[]>>(KEYS.JUDGES);
+    if (!all[hackathonId]) all[hackathonId] = [];
+    // Prevent duplicate by email
+    const exists = all[hackathonId].find((j) => j.email === judge.email);
+    if (!exists) all[hackathonId].push(judge);
+    writeObject(KEYS.JUDGES, all);
+}
+
+export function removeJudge(hackathonId: string, judgeId: string): void {
+    const all = readObject<Record<string, Judge[]>>(KEYS.JUDGES);
+    if (all[hackathonId]) {
+        all[hackathonId] = all[hackathonId].filter((j) => j.id !== judgeId);
+        writeObject(KEYS.JUDGES, all);
+    }
+}
+
+/* ================================================================
+   AI CACHE — NEW
+   ================================================================ */
+
+export function getAiCache(submissionId: string): AiEvaluation | undefined {
+    return readArray<AiEvaluation>(KEYS.AI_CACHE).find((c) => c.submissionId === submissionId);
+}
+
+export function setAiCache(evaluation: AiEvaluation): void {
+    const all = readArray<AiEvaluation>(KEYS.AI_CACHE);
+    const idx = all.findIndex((c) => c.submissionId === evaluation.submissionId);
+    if (idx !== -1) { all[idx] = evaluation; } else { all.push(evaluation); }
+    writeArray(KEYS.AI_CACHE, all);
+}
+
+/* ================================================================
+   EXTERNAL HACKATHONS (Unstop simulation) — NEW
+   ================================================================ */
+
+const SEED_EXTERNAL: ExternalHackathon[] = [
+    {
+        id: "ext_001",
+        name: "Smart India Hackathon 2026",
+        organizer: "Unstop / Govt of India",
+        prizePool: "₹1,00,000",
+        deadline: "2026-03-15",
+        url: "https://unstop.com/hackathons",
+        theme: "GovTech",
+    },
+    {
+        id: "ext_002",
+        name: "HackIndia Spring Edition",
+        organizer: "Devfolio",
+        prizePool: "$5,000",
+        deadline: "2026-04-01",
+        url: "https://devfolio.co/hackathons",
+        theme: "Web3 / AI",
+    },
+    {
+        id: "ext_003",
+        name: "ETHIndia 2026",
+        organizer: "Devfolio",
+        prizePool: "$50,000",
+        deadline: "2026-05-10",
+        url: "https://ethindia.co",
+        theme: "Blockchain",
+    },
+];
+
+export function getExternalHackathons(): ExternalHackathon[] {
+    const existing = readArray<ExternalHackathon>(KEYS.EXTERNAL_HACKATHONS);
+    if (existing.length === 0) {
+        // Seed on first access
+        writeArray(KEYS.EXTERNAL_HACKATHONS, SEED_EXTERNAL);
+        return SEED_EXTERNAL;
+    }
+    return existing;
+}
+
+/* ================================================================
+   QR SCAN LOGS (Fix 2: Admin monitoring)
+   ================================================================ */
+
+export function getQRScanLogs(hackathonId?: string): QRScanLog[] {
+    const all = readArray<QRScanLog>(KEYS.QR_SCAN_LOGS);
+    if (hackathonId) return all.filter((l) => l.hackathonId === hackathonId);
+    return all;
+}
+
+export function addQRScanLog(log: QRScanLog): void {
+    const all = readArray<QRScanLog>(KEYS.QR_SCAN_LOGS);
+    all.unshift(log);
+    writeArray(KEYS.QR_SCAN_LOGS, all);
+}
+
+/** Simulate a QR scan (for testing/demo). Called from admin monitor. */
+export function simulateQRScan(
+    hackathonId: string,
+    userEmail: string,
+    teamName: string,
+    tokenType: QRScanLog["tokenType"],
+    tokenHash: string
+): QRScanLog {
+    // Check if token exists
+    const token = findQRByToken(tokenHash);
+    let result: QRScanLog["result"];
+
+    if (!token) {
+        result = "invalid";
+    } else if (token.used) {
+        result = "duplicate";
+    } else {
+        result = "valid";
+        markQRUsed(token.id);
+    }
+
+    const log: QRScanLog = {
+        id: crypto.randomUUID().slice(0, 8),
+        hackathonId,
+        userEmail,
+        teamName,
+        tokenType,
+        tokenHash: tokenHash.slice(0, 12) + "...",
+        result,
+        scannedAt: new Date().toISOString(),
+    };
+    addQRScanLog(log);
+    return log;
+}
+
+/** Admin QR stats summary */
+export function getQRStats(hackathonId?: string): {
+    totalGenerated: number;
+    totalScans: number;
+    validScans: number;
+    duplicateAttempts: number;
+    invalidScans: number;
+} {
+    const tokens = hackathonId
+        ? readArray<QRToken>(KEYS.QR_TOKENS).filter((t) => t.hackathonId === hackathonId)
+        : readArray<QRToken>(KEYS.QR_TOKENS);
+    const logs = getQRScanLogs(hackathonId);
+
+    return {
+        totalGenerated: tokens.length,
+        totalScans: logs.length,
+        validScans: logs.filter((l) => l.result === "valid").length,
+        duplicateAttempts: logs.filter((l) => l.result === "duplicate").length,
+        invalidScans: logs.filter((l) => l.result === "invalid" || l.result === "expired").length,
+    };
+}
+
+/* ================================================================
+   RESET SYSTEM (Fix 5: Clear all data except auth)
+   ================================================================ */
+
+/** Clear all hackathon data. Does NOT touch auth tokens or user session. */
+export function resetSystem(): void {
+    // Remove all sq_ keys
+    Object.values(KEYS).forEach((key) => {
+        try { localStorage.removeItem(key); } catch { /* ignore */ }
+    });
+    // Remove legacy keys
+    try { localStorage.removeItem("global_hackathons"); } catch { /* ignore */ }
+    try { localStorage.removeItem("user_registrations"); } catch { /* ignore */ }
+    // Remove any active hackathon selections
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith("sq_active_hackathon_")) keysToRemove.push(k);
+    }
+    keysToRemove.forEach((k) => { try { localStorage.removeItem(k); } catch { /* ignore */ } });
+}
+
+/* ================================================================
+   GRIEVANCES (Feature 2: Student grievance system)
+   ================================================================ */
+
+export function getGrievances(hackathonId?: string, userEmail?: string): Grievance[] {
+    const all = readArray<Grievance>(KEYS.GRIEVANCES);
+    return all.filter((g) => {
+        if (hackathonId && g.hackathonId !== hackathonId) return false;
+        if (userEmail && g.userEmail !== userEmail) return false;
+        return true;
+    });
+}
+
+export function createGrievance(grievance: Grievance): void {
+    const all = readArray<Grievance>(KEYS.GRIEVANCES);
+    all.unshift(grievance);
+    writeArray(KEYS.GRIEVANCES, all);
+}
+
+export function updateGrievance(id: string, updates: Partial<Grievance>): void {
+    const all = readArray<Grievance>(KEYS.GRIEVANCES);
+    const idx = all.findIndex((g) => g.id === id);
+    if (idx !== -1) {
+        all[idx] = { ...all[idx], ...updates, updatedAt: new Date().toISOString() };
+        writeArray(KEYS.GRIEVANCES, all);
+    }
+}
+
+/* ================================================================
+   TEAM ELIGIBILITY (Feature 3: dual verification check)
+   ================================================================ */
+
+/** Returns true only if ALL members in the registration have verificationStatus === true */
+export function isTeamEligible(regId: string): boolean {
+    const all = getRegistrations();
+    const reg = all.find((r) => r.id === regId);
+    if (!reg || !reg.members || reg.members.length === 0) return false;
+    return reg.members.every((m) => m.verificationStatus === true);
+}
+
+/* ================================================================
+   LINKEDIN POSTS (Feature 4: cached generated posts)
+   ================================================================ */
+
+export function getLinkedInPost(userEmail: string, hackathonId: string): LinkedInPost | undefined {
+    const all = readArray<LinkedInPost>(KEYS.LINKEDIN_POSTS);
+    return all.find((p) => p.userEmail === userEmail && p.hackathonId === hackathonId);
+}
+
+export function saveLinkedInPost(post: LinkedInPost): void {
+    const all = readArray<LinkedInPost>(KEYS.LINKEDIN_POSTS);
+    const idx = all.findIndex((p) => p.userEmail === post.userEmail && p.hackathonId === post.hackathonId);
+    if (idx !== -1) all[idx] = post; else all.push(post);
+    writeArray(KEYS.LINKEDIN_POSTS, all);
+}
+
+/* ================================================================
+   UTILITY: SHA-256 hash
    ================================================================ */
 
 export async function sha256(message: string): Promise<string> {

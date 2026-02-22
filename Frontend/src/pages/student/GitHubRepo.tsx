@@ -6,7 +6,7 @@
 
 import DashboardSidebar from "@/components/DashboardSidebar";
 import { useAuth } from "@/context/AuthContext";
-import { LayoutDashboard, Upload, Github, QrCode, Bell, UserCheck, CheckCircle, Edit3, ExternalLink } from "lucide-react";
+import { LayoutDashboard, Upload, Github, QrCode, Bell, UserCheck, CheckCircle, Edit3, ExternalLink, HelpCircle, Linkedin } from "lucide-react";
 import { useState, useEffect } from "react";
 import { motion } from "framer-motion";
 import { toast } from "@/hooks/use-toast";
@@ -23,6 +23,8 @@ const sidebarItems = [
     { to: "/student/qr", label: "My QR Code", icon: QrCode },
     { to: "/student/notifications", label: "Notifications", icon: Bell },
     { to: "/student/verify", label: "Face Verify", icon: UserCheck },
+    { to: "/student/grievance", label: "Grievance & Support", icon: HelpCircle },
+    { to: "/student/linkedin", label: "LinkedIn Post", icon: Linkedin },
 ];
 
 // GitHub URL validation regex

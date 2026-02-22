@@ -1,14 +1,18 @@
 // =============================================================================
-// HackathonDetail.tsx — Fully dynamic admin hackathon management
-// All tabs load/save from localStorage via storage.ts.
-// No mock data whatsoever.
+// HackathonDetail.tsx — Patches 4, 7, 9: per-member verify + live judge list
+// Patch 4: participants tab shows individual members with verify buttons
+// Patch 7: "Add Judge" immediately reflects in local state list
+// Patch 9: admin face verification on per-member basis with pixel similarity
 // =============================================================================
 
 import DashboardSidebar from "@/components/DashboardSidebar";
-import { LayoutDashboard, Trophy, Bell, HelpCircle, ArrowLeft, PlusCircle, Trash2, Download, Check, X } from "lucide-react";
+import {
+  LayoutDashboard, Trophy, Bell, HelpCircle, ArrowLeft,
+  PlusCircle, Trash2, Download, Check, X, Camera, UserCheck, Loader2
+} from "lucide-react";
 import { motion } from "framer-motion";
 import { Link, useParams } from "react-router-dom";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -24,70 +28,115 @@ import {
   updateHackathon,
   getRegistrations,
   updateRegistration,
+  updateMemberVerification,
   addNotification,
   getNotifications,
   getJudgeAssignments,
   addJudgeAssignment,
   getAllPPTSubmissions,
   getGitHubSubmissions,
+  getJudges,
+  addJudge,
+  removeJudge,
+  isTeamEligible,
+  getGrievances,
+  updateGrievance,
   type Hackathon,
   type Registration,
   type Round,
   type EvalCriteria,
   type Notification,
   type JudgeAssignment,
+  type Judge,
+  type TeamMember,
 } from "@/lib/storage";
 
 const sidebarItems = [
   { to: "/admin", label: "Hackathons", icon: LayoutDashboard },
-  { to: "/admin/leaderboard", label: "Leaderboard", icon: Trophy },
-  { to: "/admin/announcements", label: "Announcements", icon: Bell },
+  // { to: "/admin/leaderboard", label: "Leaderboard", icon: Trophy },
+  // { to: "/admin/announcements", label: "Announcements", icon: Bell },
   { to: "/helpline", label: "Helpline", icon: HelpCircle },
 ];
+
+/* ── Face Pixel Similarity (simple grayscale diff) ── */
+async function compareImages(base64A: string, base64B: string): Promise<number> {
+  return new Promise((resolve) => {
+    const SIZE = 32;
+    const canvasA = document.createElement("canvas");
+    const canvasB = document.createElement("canvas");
+    canvasA.width = canvasB.width = SIZE;
+    canvasA.height = canvasB.height = SIZE;
+    const ctxA = canvasA.getContext("2d")!;
+    const ctxB = canvasB.getContext("2d")!;
+
+    const imgA = new Image();
+    const imgB = new Image();
+    let loaded = 0;
+
+    const onLoad = () => {
+      loaded++;
+      if (loaded < 2) return;
+
+      ctxA.drawImage(imgA, 0, 0, SIZE, SIZE);
+      ctxB.drawImage(imgB, 0, 0, SIZE, SIZE);
+      const dataA = ctxA.getImageData(0, 0, SIZE, SIZE).data;
+      const dataB = ctxB.getImageData(0, 0, SIZE, SIZE).data;
+
+      let diff = 0;
+      for (let i = 0; i < dataA.length; i += 4) {
+        const grayA = 0.299 * dataA[i] + 0.587 * dataA[i + 1] + 0.114 * dataA[i + 2];
+        const grayB = 0.299 * dataB[i] + 0.587 * dataB[i + 1] + 0.114 * dataB[i + 2];
+        diff += Math.abs(grayA - grayB);
+      }
+      const maxDiff = 255 * SIZE * SIZE;
+      const similarity = Math.round((1 - diff / maxDiff) * 100);
+      resolve(Math.max(0, Math.min(100, similarity)));
+    };
+
+    imgA.onload = imgB.onload = onLoad;
+    imgA.src = base64A;
+    imgB.src = base64B;
+  });
+}
 
 export default function HackathonDetail() {
   const { id } = useParams();
 
-  // ── Hackathon data ──
   const [hackathon, setHackathon] = useState<Hackathon | null>(null);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
-
-  // ── Rounds / Timeline ──
   const [rounds, setRounds] = useState<Round[]>([]);
-
-  // ── Team Rules ──
   const [minTeam, setMinTeam] = useState("2");
   const [maxTeam, setMaxTeam] = useState("5");
-
-  // ── Evaluation ──
   const [criteria, setCriteria] = useState<EvalCriteria[]>([]);
   const [aiWeight, setAiWeight] = useState(50);
-
-  // ── Announcements ──
   const [announcementTitle, setAnnouncementTitle] = useState("");
   const [announcementMsg, setAnnouncementMsg] = useState("");
   const [announcements, setAnnouncements] = useState<Notification[]>([]);
-
-  // ── Participants ──
   const [participants, setParticipants] = useState<Registration[]>([]);
-
-  // ── Judges & Assignments ──
-  const [judgeEmail, setJudgeEmail] = useState("");
-  const [judgeName, setJudgeName] = useState("");
   const [judgeAssignments, setJudgeAssignments] = useState<JudgeAssignment[]>([]);
-
-  // ── Leaderboard ──
   const [leaderboard, setLeaderboard] = useState<any[]>([]);
 
-  // ── Load all data ──
+  // Patch 7: live judge list
+  const [judges, setJudges] = useState<Judge[]>([]);
+  const [judgeEmail, setJudgeEmail] = useState("");
+  const [judgeName, setJudgeName] = useState("");
+
+  // Patch 9: per-member webcam verification
+  const [verifyTarget, setVerifyTarget] = useState<{ regId: string; memberIdx: number; storedFace: string | null } | null>(null);
+  const [cameraError, setCameraError] = useState("");
+  const [capturedImage, setCapturedImage] = useState<string | null>(null);
+  const [similarity, setSimilarity] = useState<number | null>(null);
+  const [verifying, setVerifying] = useState(false);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+
   useEffect(() => {
     if (!id) return;
     const h = getHackathon(id);
     if (!h) return;
-
     setHackathon(h);
     setName(h.name);
     setDescription(h.description || h.desc || "");
@@ -99,80 +148,52 @@ export default function HackathonDetail() {
     setCriteria(h.criteria || []);
     setAiWeight(h.aiWeight ?? 50);
 
-    // Load participants from registrations
-    const regs = getRegistrations(id);
-    setParticipants(regs);
-
-    // Load announcements
-    const notifs = getNotifications(id);
-    setAnnouncements(notifs);
-
-    // Load judge assignments
+    setParticipants(getRegistrations(id));
+    setAnnouncements(getNotifications(id));
     const assignments = getJudgeAssignments(undefined, id);
     setJudgeAssignments(assignments);
-
-    // Build leaderboard from assignments
+    // Patch 7: Load judges
+    setJudges(getJudges(id));
     buildLeaderboard(assignments, h.aiWeight ?? 50);
   }, [id]);
 
-  // ── Build leaderboard from judge scores + AI scores ──
   const buildLeaderboard = (assignments: JudgeAssignment[], weight: number) => {
-    // Group by team, compute final score
-    const teamScores: Record<string, { team: string; aiScore: number | null; judgeScore: number | null; final: number }> = {};
-
+    const teamScores: Record<string, any> = {};
     assignments.forEach((a) => {
       if (!teamScores[a.teamName]) {
-        teamScores[a.teamName] = { team: a.teamName, aiScore: a.aiScore, judgeScore: a.judgeScore, final: 0 };
+        teamScores[a.teamName] = { team: a.teamName, aiScore: a.aiScore, judgeScore: a.judgeScore };
       } else {
-        // Average if multiple judges
-        if (a.judgeScore != null) {
-          const existing = teamScores[a.teamName];
-          if (existing.judgeScore != null) {
-            existing.judgeScore = (existing.judgeScore + a.judgeScore) / 2;
-          } else {
-            existing.judgeScore = a.judgeScore;
-          }
-        }
         if (a.aiScore != null) teamScores[a.teamName].aiScore = a.aiScore;
+        if (a.judgeScore != null) {
+          const ex = teamScores[a.teamName].judgeScore;
+          teamScores[a.teamName].judgeScore = ex != null ? Math.round((ex + a.judgeScore) / 2) : a.judgeScore;
+        }
       }
     });
-
-    // Calculate final scores
-    const entries = Object.values(teamScores).map((t) => {
-      const ai = t.aiScore || 0;
-      const judge = t.judgeScore || 0;
-      t.final = Math.round((weight / 100) * ai + ((100 - weight) / 100) * judge);
-      return t;
-    });
-
-    // Sort by final score descending
-    entries.sort((a, b) => b.final - a.final);
-    setLeaderboard(entries.map((e, i) => ({ rank: i + 1, ...e })));
+    const entries = Object.values(teamScores)
+      .map((t: any) => {
+        const ai = t.aiScore || 0;
+        const judge = t.judgeScore || 0;
+        return { ...t, final: Math.round((weight / 100) * ai + ((100 - weight) / 100) * judge) };
+      })
+      .sort((a: any, b: any) => b.final - a.final)
+      .map((e: any, i: number) => ({ rank: i + 1, ...e }));
+    setLeaderboard(entries);
   };
 
-  // ── Save overview ──
   const saveOverview = () => {
     if (!id) return;
     updateHackathon(id, { name, description, desc: description, startDate, endDate });
-    toast({ title: "Changes saved" });
+    toast({ title: "Saved" });
   };
 
-  // ── Timeline: Add round ──
   const addRound = () => {
-    const newRound: Round = {
-      id: crypto.randomUUID().slice(0, 8),
-      name: `Round ${rounds.length + 1}`,
-      description: "",
-      deadline: "",
-      submissionType: "PPT",
-      shortlist: false,
-    };
+    const newRound: Round = { id: crypto.randomUUID().slice(0, 8), name: `Round ${rounds.length + 1}`, description: "", deadline: "", submissionType: "PPT", shortlist: false };
     const updated = [...rounds, newRound];
     setRounds(updated);
     if (id) updateHackathon(id, { rounds: updated });
   };
 
-  // ── Timeline: Remove round ──
   const removeRound = (roundId: string) => {
     const updated = rounds.filter((r) => r.id !== roundId);
     setRounds(updated);
@@ -180,60 +201,40 @@ export default function HackathonDetail() {
     toast({ title: "Round removed" });
   };
 
-  // ── Timeline: Update round field ──
   const updateRound = (roundId: string, field: keyof Round, value: any) => {
     const updated = rounds.map((r) => r.id === roundId ? { ...r, [field]: value } : r);
     setRounds(updated);
     if (id) updateHackathon(id, { rounds: updated });
   };
 
-  // ── Shortlist participant ──
-  const handleShortlist = (regId: string, newStatus: "Shortlisted" | "Rejected" | "Verified") => {
-    updateRegistration(regId, { status: newStatus });
-    setParticipants((prev) =>
-      prev.map((p) => p.id === regId ? { ...p, status: newStatus } : p)
-    );
-    toast({ title: `Participant ${newStatus}` });
+  const handleShortlist = (regId: string, status: "Shortlisted" | "Rejected" | "Verified") => {
+    updateRegistration(regId, { status });
+    setParticipants((prev) => prev.map((p) => p.id === regId ? { ...p, status } : p));
+    toast({ title: `Participant ${status}` });
   };
 
-  // ── Team rules save ──
   const saveTeamRules = () => {
     if (!id) return;
     updateHackathon(id, { minTeamSize: minTeam, maxTeamSize: maxTeam });
-    toast({ title: "Team rules saved" });
+    toast({ title: "Saved" });
   };
 
-  // ── Evaluation: Add criteria ──
-  const addCriteria = () => {
-    const newCriteria: EvalCriteria = {
-      id: crypto.randomUUID().slice(0, 8),
-      name: "",
-      weight: 0,
-    };
-    setCriteria([...criteria, newCriteria]);
-  };
+  const addCriteria = () => setCriteria([...criteria, { id: crypto.randomUUID().slice(0, 8), name: "", weight: 0 }]);
+  const removeCriteria = (cid: string) => setCriteria(criteria.filter((c) => c.id !== cid));
 
-  // ── Evaluation: Remove criteria ──
-  const removeCriteria = (critId: string) => {
-    setCriteria(criteria.filter((c) => c.id !== critId));
-  };
-
-  // ── Evaluation: Save ──
   const saveEvaluation = () => {
-    const total = criteria.reduce((sum, c) => sum + (c.weight || 0), 0);
+    const total = criteria.reduce((s, c) => s + (c.weight || 0), 0);
     if (criteria.length > 0 && total !== 100) {
-      toast({ title: "Weight Error", description: `Total weight must be 100%. Currently: ${total}%`, variant: "destructive" });
+      toast({ title: "Weight Error", description: `Total must be 100%. Currently: ${total}%`, variant: "destructive" });
       return;
     }
     if (id) updateHackathon(id, { criteria, aiWeight });
     toast({ title: "Evaluation criteria saved" });
   };
 
-  // ── Post announcement ──
   const postAnnouncement = () => {
     if (!announcementTitle || !announcementMsg) {
-      toast({ title: "Fill all fields", variant: "destructive" });
-      return;
+      toast({ title: "Fill all fields", variant: "destructive" }); return;
     }
     const notification: Notification = {
       id: crypto.randomUUID().slice(0, 8),
@@ -244,66 +245,152 @@ export default function HackathonDetail() {
     };
     addNotification(notification);
     setAnnouncements([notification, ...announcements]);
-    setAnnouncementTitle("");
-    setAnnouncementMsg("");
-    toast({ title: "Announcement posted", description: "Students will see this in their notifications." });
+    setAnnouncementTitle(""); setAnnouncementMsg("");
+    toast({ title: "Announcement posted" });
   };
 
-  // ── Add judge ──
-  const handleAddJudge = () => {
-    if (!judgeEmail || !judgeName) {
-      toast({ title: "Fill judge details", variant: "destructive" });
-      return;
+  /* ── Fix 3: Add judge → register in Django + localStorage ── */
+  const handleAddJudge = async () => {
+    if (!judgeEmail.trim() || !judgeName.trim()) {
+      toast({ title: "Fill judge details", variant: "destructive" }); return;
     }
-    toast({ title: "Judge added", description: `${judgeName} can now be assigned teams.` });
-    setJudgeEmail("");
-    setJudgeName("");
+    const newJudge: Judge = {
+      id: crypto.randomUUID().slice(0, 8),
+      name: judgeName.trim(),
+      email: judgeEmail.trim(),
+      hackathonId: id || "",
+    };
+    addJudge(id || "", newJudge);
+    setJudges((prev) => [...prev, newJudge]); // immediate UI update
+
+    // Fix 3: Auto-register judge in Django so they can log in
+    try {
+      const res = await fetch("http://127.0.0.1:8000/api/auth/signup/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: judgeName.trim().replace(/\s+/g, "_").toLowerCase(),
+          email: judgeEmail.trim(),
+          password: "judge123",  // Default password — judge should change it
+          role: "judge",
+        }),
+      });
+      if (res.ok) {
+        toast({ title: "Judge added", description: `${newJudge.name} registered. Default password: judge123` });
+      } else {
+        const err = await res.json().catch(() => ({}));
+        // If email already exists, that's OK — judge can still log in
+        if (err?.email?.[0]?.includes("already")) {
+          toast({ title: "Judge added", description: `${newJudge.name} (account already exists)` });
+        } else {
+          toast({ title: "Judge added locally", description: "Could not auto-register in backend. Create account manually.", variant: "destructive" });
+        }
+      }
+    } catch {
+      toast({ title: "Judge added locally", description: "Backend unreachable. Judge may need manual account creation.", variant: "destructive" });
+    }
+    setJudgeEmail(""); setJudgeName("");
   };
 
-  // ── Assign team to judge ──
-  const handleAssignTeam = (judgeEmail: string, judgeName: string, reg: Registration) => {
-    // Get PPT and GitHub submissions
+  const handleRemoveJudge = (judgeId: string) => {
+    removeJudge(id || "", judgeId);
+    setJudges((prev) => prev.filter((j) => j.id !== judgeId));
+    toast({ title: "Judge removed" });
+  };
+
+  const handleAssignTeam = (judge: Judge, reg: Registration) => {
     const ppts = getAllPPTSubmissions(id);
     const githubs = getGitHubSubmissions(id);
     const ppt = ppts.find((p) => p.userEmail === reg.userEmail);
     const github = githubs.find((g) => g.userEmail === reg.userEmail);
+    const alreadyAssigned = judgeAssignments.some((a) => a.teamId === reg.id && a.judgeEmail === judge.email);
+    if (alreadyAssigned) return;
 
     const assignment: JudgeAssignment = {
-      hackathonId: id || "",
-      judgeEmail,
-      judgeName,
-      teamName: reg.teamName,
-      teamId: reg.id,
-      pptLink: ppt?.link || null,
-      pptName: ppt?.name || null,
+      hackathonId: id || "", judgeEmail: judge.email, judgeName: judge.name,
+      teamName: reg.teamName, teamId: reg.id,
+      pptLink: ppt?.link || null, pptName: ppt?.name || null,
       githubUrl: github?.url || null,
-      aiScore: null,
-      aiSummary: null,
-      aiStrengths: null,
-      aiWeaknesses: null,
-      judgeScore: null,
-      status: "Pending",
+      repoContent: null, pptContent: null,
+      aiScore: null, aiSummary: null, aiStrengths: null, aiWeaknesses: null,
+      judgeScore: null, status: "Pending",
     };
     addJudgeAssignment(assignment);
     setJudgeAssignments((prev) => [...prev, assignment]);
-    toast({ title: "Team assigned", description: `${reg.teamName} → ${judgeName}` });
+    toast({ title: "Team assigned", description: `${reg.teamName} → ${judge.name}` });
   };
 
-  // ── Export CSV ──
-  const exportCSV = () => {
-    if (leaderboard.length === 0) {
-      toast({ title: "No data to export", variant: "destructive" });
+  /* ── Patch 9: Face Verification ── */
+  const openVerification = async (reg: Registration, memberIdx: number) => {
+    setCameraError(""); setCapturedImage(null); setSimilarity(null);
+    setVerifyTarget({ regId: reg.id, memberIdx, storedFace: reg.members[memberIdx]?.faceEncoding || reg.faceImage });
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" } });
+      streamRef.current = stream;
+      setTimeout(() => {
+        if (videoRef.current) videoRef.current.srcObject = stream;
+      }, 100);
+    } catch {
+      setCameraError("Camera access denied");
+    }
+  };
+
+  const closeVerification = () => {
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    setVerifyTarget(null);
+    setCapturedImage(null);
+    setSimilarity(null);
+    setCameraError("");
+  };
+
+  const captureAndCompare = async () => {
+    if (!videoRef.current || !verifyTarget) return;
+    setVerifying(true);
+
+    const canvas = document.createElement("canvas");
+    canvas.width = videoRef.current.videoWidth || 300;
+    canvas.height = videoRef.current.videoHeight || 300;
+    canvas.getContext("2d")!.drawImage(videoRef.current, 0, 0);
+    const captured = canvas.toDataURL("image/jpeg", 0.7);
+    setCapturedImage(captured);
+
+    if (!verifyTarget.storedFace) {
+      // No stored face → just capture as reference
+      setSimilarity(null);
+      updateMemberVerification(verifyTarget.regId, verifyTarget.memberIdx, true, captured);
+      setParticipants(getRegistrations(id));
+      toast({ title: "Face captured and marked verified (no reference image)" });
+      closeVerification();
+      setVerifying(false);
       return;
     }
+
+    const sim = await compareImages(verifyTarget.storedFace, captured);
+    setSimilarity(sim);
+    setVerifying(false);
+
+    if (sim >= 70) {
+      updateMemberVerification(verifyTarget.regId, verifyTarget.memberIdx, true, captured);
+      setParticipants(getRegistrations(id));
+      toast({ title: `Verified! Similarity: ${sim}%`, description: "Member marked as verified" });
+      closeVerification();
+    } else {
+      toast({
+        title: `Low similarity: ${sim}%`,
+        description: "Below 70% threshold. Try again with better lighting.",
+        variant: "destructive",
+      });
+    }
+  };
+
+  const exportCSV = () => {
+    if (leaderboard.length === 0) { toast({ title: "No data", variant: "destructive" }); return; }
     const headers = ["Rank", "Team", "AI Score", "Judge Score", "Final Score"];
     const rows = leaderboard.map((r) => [r.rank, r.team, r.aiScore ?? "N/A", r.judgeScore ?? "N/A", r.final]);
-    const csv = [headers, ...rows].map((row) => row.join(",")).join("\n");
+    const csv = [headers, ...rows].map((r) => r.join(",")).join("\n");
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${name || "hackathon"}_leaderboard.csv`;
-    a.click();
+    const a = document.createElement("a"); a.href = url; a.download = `${name}_leaderboard.csv`; a.click();
     URL.revokeObjectURL(url);
     toast({ title: "CSV exported" });
   };
@@ -312,9 +399,8 @@ export default function HackathonDetail() {
     return (
       <div className="flex min-h-screen pt-16">
         <DashboardSidebar items={sidebarItems} title="Admin" />
-        <main className="flex-1 p-6 md:p-8">
-          <p className="text-muted-foreground">Hackathon not found.</p>
-          <Link to="/admin" className="text-primary hover:underline text-sm mt-2 inline-block">← Back to Hackathons</Link>
+        <main className="flex-1 p-6">
+          <p className="text-muted-foreground">Hackathon not found. <Link to="/admin" className="text-primary hover:underline">← Back</Link></p>
         </main>
       </div>
     );
@@ -329,7 +415,7 @@ export default function HackathonDetail() {
             <ArrowLeft className="h-4 w-4" /> Back
           </Link>
           <h1 className="mb-1 font-display text-2xl font-bold">{name}</h1>
-          <p className="mb-6 text-sm text-muted-foreground">Hackathon ID: {id}</p>
+          <p className="mb-6 text-sm text-muted-foreground">ID: {id}</p>
 
           <Tabs defaultValue="overview" className="space-y-6">
             <TabsList className="flex-wrap">
@@ -341,6 +427,7 @@ export default function HackathonDetail() {
               <TabsTrigger value="participants">Participants</TabsTrigger>
               <TabsTrigger value="judges">Judges</TabsTrigger>
               <TabsTrigger value="leaderboard">Leaderboard</TabsTrigger>
+              <TabsTrigger value="grievances">Grievances</TabsTrigger>
             </TabsList>
 
             {/* ── OVERVIEW ── */}
@@ -371,24 +458,14 @@ export default function HackathonDetail() {
                   {rounds.map((r) => (
                     <div key={r.id} className="rounded-xl border border-border/50 p-4">
                       <div className="mb-3 flex items-center justify-between">
-                        <Input
-                          value={r.name}
-                          onChange={(e) => updateRound(r.id, "name", e.target.value)}
-                          className="font-semibold max-w-xs"
-                        />
+                        <Input value={r.name} onChange={(e) => updateRound(r.id, "name", e.target.value)} className="font-semibold max-w-xs" />
                         <Button variant="ghost" size="icon" onClick={() => removeRound(r.id)}>
                           <Trash2 className="h-4 w-4 text-destructive" />
                         </Button>
                       </div>
                       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-sm">
-                        <div>
-                          <Label className="text-xs">Description</Label>
-                          <Input className="mt-1" value={r.description} onChange={(e) => updateRound(r.id, "description", e.target.value)} />
-                        </div>
-                        <div>
-                          <Label className="text-xs">Deadline</Label>
-                          <Input className="mt-1" type="date" value={r.deadline} onChange={(e) => updateRound(r.id, "deadline", e.target.value)} />
-                        </div>
+                        <div><Label className="text-xs">Description</Label><Input className="mt-1" value={r.description} onChange={(e) => updateRound(r.id, "description", e.target.value)} /></div>
+                        <div><Label className="text-xs">Deadline</Label><Input className="mt-1" type="date" value={r.deadline} onChange={(e) => updateRound(r.id, "deadline", e.target.value)} /></div>
                         <div>
                           <Label className="text-xs">Submission Type</Label>
                           <Select value={r.submissionType} onValueChange={(v) => updateRound(r.id, "submissionType", v)}>
@@ -400,18 +477,14 @@ export default function HackathonDetail() {
                             </SelectContent>
                           </Select>
                         </div>
-                        <div className="flex items-end gap-2">
+                        <div className="flex items-end gap-2 pb-1">
                           <Label className="text-xs">Shortlist</Label>
                           <Switch checked={r.shortlist} onCheckedChange={(v) => updateRound(r.id, "shortlist", v)} />
                         </div>
                       </div>
                     </div>
                   ))}
-                  {rounds.length === 0 && (
-                    <p className="text-sm text-muted-foreground italic py-4 text-center">
-                      No rounds yet. Click "Add Round" to create the event timeline.
-                    </p>
-                  )}
+                  {rounds.length === 0 && <p className="text-sm text-muted-foreground italic py-4 text-center">No rounds yet.</p>}
                 </div>
               </div>
             </TabsContent>
@@ -424,7 +497,6 @@ export default function HackathonDetail() {
                   <div><Label>Min Team Size</Label><Input className="mt-1.5" type="number" min={1} value={minTeam} onChange={(e) => setMinTeam(e.target.value)} /></div>
                   <div><Label>Max Team Size</Label><Input className="mt-1.5" type="number" min={1} value={maxTeam} onChange={(e) => setMaxTeam(e.target.value)} /></div>
                 </div>
-                {/* "Prevent duplicate team names" toggle removed as per requirements */}
                 <Button className="btn-primary-glow" onClick={saveTeamRules}>Save</Button>
               </div>
             </TabsContent>
@@ -433,6 +505,14 @@ export default function HackathonDetail() {
             <TabsContent value="evaluation">
               <div className="glass-card p-6">
                 <h2 className="mb-4 font-display text-lg font-semibold">Evaluation Matrix</h2>
+                {criteria.length > 0 && (() => {
+                  const total = criteria.reduce((s, c) => s + (c.weight || 0), 0);
+                  return (
+                    <p className={`mb-3 text-xs font-semibold ${total === 100 ? "text-success" : "text-destructive"}`}>
+                      Weight total: {total}% {total !== 100 && "(must equal 100%)"}
+                    </p>
+                  );
+                })()}
                 <Table>
                   <TableHeader>
                     <TableRow>
@@ -444,65 +524,28 @@ export default function HackathonDetail() {
                   <TableBody>
                     {criteria.map((c) => (
                       <TableRow key={c.id}>
-                        <TableCell>
-                          <Input
-                            value={c.name}
-                            onChange={(e) => setCriteria(criteria.map((x) => x.id === c.id ? { ...x, name: e.target.value } : x))}
-                          />
-                        </TableCell>
-                        <TableCell>
-                          <Input
-                            type="number"
-                            value={c.weight}
-                            min={0}
-                            max={100}
-                            onChange={(e) => setCriteria(criteria.map((x) => x.id === c.id ? { ...x, weight: parseInt(e.target.value) || 0 } : x))}
-                          />
-                        </TableCell>
-                        <TableCell>
-                          <Button variant="ghost" size="icon" onClick={() => removeCriteria(c.id)}>
-                            <Trash2 className="h-4 w-4 text-destructive" />
-                          </Button>
-                        </TableCell>
+                        <TableCell><Input value={c.name} onChange={(e) => setCriteria(criteria.map((x) => x.id === c.id ? { ...x, name: e.target.value } : x))} /></TableCell>
+                        <TableCell><Input type="number" value={c.weight} min={0} max={100} onChange={(e) => setCriteria(criteria.map((x) => x.id === c.id ? { ...x, weight: parseInt(e.target.value) || 0 } : x))} /></TableCell>
+                        <TableCell><Button variant="ghost" size="icon" onClick={() => removeCriteria(c.id)}><Trash2 className="h-4 w-4 text-destructive" /></Button></TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
                 </Table>
-
-                {/* Weight total indicator */}
-                {criteria.length > 0 && (
-                  <div className="mt-2">
-                    {(() => {
-                      const total = criteria.reduce((s, c) => s + (c.weight || 0), 0);
-                      return (
-                        <p className={`text-xs font-semibold ${total === 100 ? "text-success" : "text-destructive"}`}>
-                          Total: {total}% {total !== 100 && "(must equal 100%)"}
-                        </p>
-                      );
-                    })()}
-                  </div>
-                )}
-
-                <Button size="sm" variant="outline" className="mt-3 gap-1.5" onClick={addCriteria}>
-                  <PlusCircle className="h-4 w-4" /> Add Criteria
-                </Button>
-
-                {/* AI/Judge weight slider */}
+                <Button size="sm" variant="outline" className="mt-3 gap-1.5" onClick={addCriteria}><PlusCircle className="h-4 w-4" /> Add Criteria</Button>
                 <div className="mt-6 rounded-xl border border-border/50 p-4">
                   <h3 className="mb-3 font-display text-sm font-semibold">Score Weights</h3>
                   <div className="flex items-center gap-4">
-                    <div className="flex-1">
-                      <Label className="text-xs">AI Weight: {aiWeight}%</Label>
-                      <input type="range" min={0} max={100} value={aiWeight} onChange={(e) => setAiWeight(Number(e.target.value))} className="mt-1 w-full accent-primary" />
-                    </div>
-                    <div className="flex-1">
-                      <Label className="text-xs">Judge Weight: {100 - aiWeight}%</Label>
-                      <input type="range" min={0} max={100} value={100 - aiWeight} readOnly className="mt-1 w-full accent-accent" />
-                    </div>
+                    <div className="flex-1"><Label className="text-xs">AI Weight: {aiWeight}%</Label><input type="range" min={0} max={100} value={aiWeight} onChange={(e) => setAiWeight(Number(e.target.value))} className="mt-1 w-full accent-primary" /></div>
+                    <div className="flex-1"><Label className="text-xs">Judge Weight: {100 - aiWeight}%</Label><input type="range" min={0} max={100} value={100 - aiWeight} readOnly className="mt-1 w-full accent-accent" /></div>
                   </div>
                 </div>
-
-                <Button className="btn-primary-glow mt-4" onClick={saveEvaluation}>Save Evaluation</Button>
+                <Button
+                  className="btn-primary-glow mt-4"
+                  onClick={saveEvaluation}
+                  disabled={criteria.length > 0 && criteria.reduce((s, c) => s + (c.weight || 0), 0) !== 100}
+                >
+                  Save Evaluation
+                </Button>
               </div>
             </TabsContent>
 
@@ -518,91 +561,95 @@ export default function HackathonDetail() {
                 <div className="space-y-3">
                   {announcements.map((a) => (
                     <div key={a.id} className="rounded-lg border border-border/30 p-4">
-                      <div className="flex items-center justify-between">
-                        <h3 className="text-sm font-semibold">{a.title}</h3>
-                        <span className="text-xs text-muted-foreground">{a.date}</span>
-                      </div>
+                      <div className="flex justify-between"><h3 className="text-sm font-semibold">{a.title}</h3><span className="text-xs text-muted-foreground">{a.date}</span></div>
                       <p className="mt-1 text-sm text-muted-foreground">{a.message}</p>
                     </div>
                   ))}
-                  {announcements.length === 0 && (
-                    <p className="text-sm text-muted-foreground italic text-center py-4">No announcements yet.</p>
-                  )}
+                  {announcements.length === 0 && <p className="text-sm text-muted-foreground italic text-center py-4">No announcements yet.</p>}
                 </div>
               </div>
             </TabsContent>
 
-            {/* ── PARTICIPANTS ── */}
+            {/* ── PARTICIPANTS – Patch 4: per-member rows + Patch 9: face verify ── */}
             <TabsContent value="participants">
               <div className="glass-card p-6">
-                <h2 className="mb-4 font-display text-lg font-semibold">
-                  Registered Participants ({participants.length})
-                </h2>
+                <h2 className="mb-4 font-display text-lg font-semibold">Registered Teams ({participants.length})</h2>
                 {participants.length === 0 ? (
-                  <p className="text-sm text-muted-foreground italic text-center py-8">
-                    No registrations yet for this hackathon.
-                  </p>
+                  <p className="text-sm italic text-muted-foreground text-center py-8">No registrations yet.</p>
                 ) : (
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>Name</TableHead>
-                        <TableHead>Team</TableHead>
-                        <TableHead>Email</TableHead>
-                        <TableHead>Status</TableHead>
-                        <TableHead>Face</TableHead>
-                        <TableHead>Actions</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {participants.map((p) => (
-                        <TableRow key={p.id}>
-                          <TableCell className="font-medium">{p.userName}</TableCell>
-                          <TableCell>{p.teamName}</TableCell>
-                          <TableCell className="text-muted-foreground text-xs">{p.userEmail}</TableCell>
-                          <TableCell>
+                  <div className="space-y-4">
+                    {participants.map((p) => (
+                      <div key={p.id} className="rounded-xl border border-border/50 p-4">
+                        {/* Team header */}
+                        <div className="mb-3 flex items-center justify-between">
+                          <div>
+                            <p className="font-semibold">{p.teamName}</p>
+                            <p className="text-xs text-muted-foreground">{p.userEmail}</p>
+                          </div>
+                          <div className="flex items-center gap-2">
                             <Badge variant={p.status === "Verified" || p.status === "Shortlisted" ? "default" : "secondary"}>
                               {p.status}
                             </Badge>
-                          </TableCell>
-                          <TableCell>
-                            {p.faceImage ? (
-                              <div className="h-8 w-8 rounded-full overflow-hidden border border-success/30">
-                                <img src={p.faceImage} alt="face" className="h-full w-full object-cover" />
-                              </div>
-                            ) : (
-                              <Badge variant="secondary">No</Badge>
-                            )}
-                          </TableCell>
-                          <TableCell>
                             <div className="flex gap-1">
-                              <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => handleShortlist(p.id, "Shortlisted")} title="Shortlist">
-                                <Check className="h-3.5 w-3.5 text-success" />
+                              <Button size="icon" variant="ghost" className="h-7 w-7"
+                                title={isTeamEligible(p.id) ? "Shortlist" : "All members must be verified first"}
+                                onClick={() => handleShortlist(p.id, "Shortlisted")}
+                                disabled={!isTeamEligible(p.id)}
+                              >
+                                <Check className={`h-3.5 w-3.5 ${isTeamEligible(p.id) ? "text-success" : "text-muted-foreground"}`} />
                               </Button>
-                              <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => handleShortlist(p.id, "Verified")} title="Verify">
-                                <Check className="h-3.5 w-3.5 text-primary" />
-                              </Button>
-                              <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => handleShortlist(p.id, "Rejected")} title="Reject">
+                              <Button size="icon" variant="ghost" className="h-7 w-7" title="Reject" onClick={() => handleShortlist(p.id, "Rejected")}>
                                 <X className="h-3.5 w-3.5 text-destructive" />
                               </Button>
                             </div>
-                          </TableCell>
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
+                          </div>
+                        </div>
+
+                        {/* Per-member rows — Patch 4 */}
+                        {p.members && p.members.length > 0 ? (
+                          <div className="divide-y divide-border/20">
+                            {p.members.map((member: TeamMember, idx: number) => (
+                              <div key={idx} className="flex items-center justify-between py-2">
+                                <div>
+                                  <p className="text-sm font-medium">{member.name}</p>
+                                  <p className="text-xs text-muted-foreground">{[member.phone, member.college].filter(Boolean).join(" · ")}</p>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  {member.verificationStatus ? (
+                                    <span className="flex items-center gap-1 text-xs text-success"><UserCheck className="h-3.5 w-3.5" /> Verified</span>
+                                  ) : (
+                                    <span className="text-xs text-muted-foreground">Unverified</span>
+                                  )}
+                                  {/* Patch 9: face verify button */}
+                                  <Button
+                                    size="sm" variant="outline"
+                                    className="h-7 gap-1.5 text-xs"
+                                    onClick={() => openVerification(p, idx)}
+                                  >
+                                    <Camera className="h-3 w-3" />
+                                    {member.verificationStatus ? "Retry" : "Verify"}
+                                  </Button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          // Legacy: single member button
+                          <Button size="sm" variant="outline" className="gap-1.5 text-xs" onClick={() => openVerification(p, 0)}>
+                            <Camera className="h-3 w-3" /> Verify Face
+                          </Button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
                 )}
               </div>
             </TabsContent>
 
-            {/* ── JUDGES ── */}
+            {/* ── JUDGES — Patch 7: live list ── */}
             <TabsContent value="judges">
               <div className="glass-card p-6">
-                <div className="mb-4 flex items-center justify-between">
-                  <h2 className="font-display text-lg font-semibold">Judges</h2>
-                </div>
-
-                {/* Add judge form */}
+                <h2 className="mb-4 font-display text-lg font-semibold">Judges</h2>
                 <div className="mb-6 rounded-xl border border-border/50 p-4 space-y-3">
                   <h3 className="text-sm font-semibold">Add Judge</h3>
                   <div className="grid gap-3 sm:grid-cols-2">
@@ -612,62 +659,64 @@ export default function HackathonDetail() {
                   <Button size="sm" variant="outline" onClick={handleAddJudge}>Add Judge</Button>
                 </div>
 
-                {/* Quick assign section */}
-                {judgeEmail && judgeName && participants.length > 0 && (
-                  <div className="mb-6 rounded-xl border border-primary/20 p-4">
-                    <h3 className="text-sm font-semibold mb-3">Quick Assign Teams to {judgeName}</h3>
-                    <div className="flex flex-wrap gap-2">
-                      {participants.map((p) => {
-                        const alreadyAssigned = judgeAssignments.some(
-                          (a) => a.teamId === p.id && a.judgeEmail === judgeEmail
-                        );
-                        return (
-                          <Button
-                            key={p.id}
-                            size="sm"
-                            variant={alreadyAssigned ? "secondary" : "outline"}
-                            disabled={alreadyAssigned}
-                            onClick={() => handleAssignTeam(judgeEmail, judgeName, p)}
-                          >
-                            {p.teamName} {alreadyAssigned && "✓"}
+                {/* Live judge list */}
+                {judges.length > 0 && (
+                  <div className="mb-6 space-y-2">
+                    <h3 className="text-sm font-semibold text-muted-foreground">Added Judges ({judges.length})</h3>
+                    {judges.map((j) => (
+                      <div key={j.id} className="flex items-center justify-between rounded-lg border border-border/30 px-4 py-3">
+                        <div>
+                          <p className="text-sm font-medium">{j.name}</p>
+                          <p className="text-xs text-muted-foreground">{j.email}</p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {participants.length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {participants.slice(0, 3).map((p) => {
+                                const assigned = judgeAssignments.some((a) => a.teamId === p.id && a.judgeEmail === j.email);
+                                return (
+                                  <Button key={p.id} size="sm" variant={assigned ? "secondary" : "outline"} disabled={assigned}
+                                    className="h-7 text-xs" onClick={() => handleAssignTeam(j, p)}>
+                                    {p.teamName} {assigned && "✓"}
+                                  </Button>
+                                );
+                              })}
+                              {participants.length > 3 && (
+                                <span className="text-xs text-muted-foreground self-center">+{participants.length - 3} more</span>
+                              )}
+                            </div>
+                          )}
+                          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => handleRemoveJudge(j.id)}>
+                            <Trash2 className="h-3.5 w-3.5 text-destructive" />
                           </Button>
-                        );
-                      })}
-                    </div>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 )}
 
-                {/* Current assignments */}
-                {judgeAssignments.length > 0 && (
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>Judge</TableHead>
-                        <TableHead>Team</TableHead>
-                        <TableHead>PPT</TableHead>
-                        <TableHead>Status</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {judgeAssignments.map((a, i) => (
-                        <TableRow key={i}>
-                          <TableCell className="font-medium">{a.judgeName}</TableCell>
-                          <TableCell>{a.teamName}</TableCell>
-                          <TableCell>{a.pptName || "—"}</TableCell>
-                          <TableCell>
-                            <Badge variant={a.status === "Evaluated" ? "default" : "secondary"}>
-                              {a.status}
-                            </Badge>
-                          </TableCell>
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
-                )}
+                {judges.length === 0 && <p className="text-sm text-muted-foreground italic">No judges added yet.</p>}
 
-                <p className="mt-3 text-xs text-muted-foreground">
-                  PPTs are mapped automatically from student submissions.
-                </p>
+                {/* Assignment summary */}
+                {judgeAssignments.length > 0 && (
+                  <div>
+                    <h3 className="mb-2 text-sm font-semibold text-muted-foreground">Assignments ({judgeAssignments.length})</h3>
+                    <Table>
+                      <TableHeader>
+                        <TableRow><TableHead>Judge</TableHead><TableHead>Team</TableHead><TableHead>Status</TableHead></TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {judgeAssignments.map((a, i) => (
+                          <TableRow key={i}>
+                            <TableCell className="font-medium">{a.judgeName}</TableCell>
+                            <TableCell>{a.teamName}</TableCell>
+                            <TableCell><Badge variant={a.status === "Evaluated" ? "default" : "secondary"}>{a.status}</Badge></TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                )}
               </div>
             </TabsContent>
 
@@ -681,9 +730,7 @@ export default function HackathonDetail() {
                   </Button>
                 </div>
                 {leaderboard.length === 0 ? (
-                  <p className="text-sm text-muted-foreground italic text-center py-8">
-                    No scores submitted yet. The leaderboard will appear once judges evaluate submissions.
-                  </p>
+                  <p className="text-sm text-muted-foreground italic text-center py-8">No scores yet.</p>
                 ) : (
                   <Table>
                     <TableHeader>
@@ -692,7 +739,7 @@ export default function HackathonDetail() {
                         <TableHead>Team</TableHead>
                         <TableHead>AI Score</TableHead>
                         <TableHead>Judge Score</TableHead>
-                        <TableHead>Final Score</TableHead>
+                        <TableHead>Final</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -710,9 +757,97 @@ export default function HackathonDetail() {
                 )}
               </div>
             </TabsContent>
+
+            {/* ── GRIEVANCES ── Feature 2: Admin grievance management */}
+            <TabsContent value="grievances">
+              <div className="glass-card p-6">
+                <h2 className="mb-4 font-display text-lg font-semibold">Grievances</h2>
+                {(() => {
+                  const grievances = id ? getGrievances(id) : [];
+                  if (grievances.length === 0) {
+                    return <p className="text-sm italic text-muted-foreground text-center py-8">No grievances submitted.</p>;
+                  }
+                  return (
+                    <div className="space-y-4">
+                      {grievances.map((g) => (
+                        <div key={g.id} className="rounded-xl border border-border/50 p-4 space-y-3">
+                          <div className="flex items-start justify-between">
+                            <div>
+                              <h3 className="text-sm font-semibold">{g.title}</h3>
+                              <p className="text-xs text-muted-foreground">{g.userName} ({g.userEmail}) · {g.category} · {new Date(g.createdAt).toLocaleDateString()}</p>
+                            </div>
+                            <select
+                              value={g.status}
+                              onChange={(e) => {
+                                updateGrievance(g.id, { status: e.target.value as any });
+                              }}
+                              className="rounded-lg border border-border bg-secondary/50 px-2 py-1 text-xs"
+                            >
+                              <option value="Open">Open</option>
+                              <option value="In Progress">In Progress</option>
+                              <option value="Resolved">Resolved</option>
+                            </select>
+                          </div>
+                          <p className="text-sm text-muted-foreground">{g.description}</p>
+                          {g.response && (
+                            <div className="rounded-lg bg-primary/5 border border-primary/20 p-2 text-sm">
+                              <span className="text-xs font-semibold text-primary">Response:</span> {g.response}
+                            </div>
+                          )}
+                          <div className="flex gap-2">
+                            <Input
+                              placeholder="Type admin response..."
+                              defaultValue={g.response || ""}
+                              onBlur={(e) => {
+                                if (e.target.value.trim()) {
+                                  updateGrievance(g.id, { response: e.target.value.trim() });
+                                  toast({ title: "Response saved" });
+                                }
+                              }}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
+              </div>
+            </TabsContent>
           </Tabs>
         </motion.div>
       </main>
+
+      {/* ── Patch 9: Face Verification Modal ── */}
+      {verifyTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm">
+          <div className="glass-card mx-4 w-full max-w-sm p-6">
+            <h2 className="mb-4 font-display text-lg font-semibold">Face Verification</h2>
+            {cameraError ? (
+              <p className="text-sm text-destructive">{cameraError}</p>
+            ) : (
+              <div className="space-y-4">
+                <video ref={videoRef} autoPlay playsInline muted className="w-full rounded-xl bg-black" />
+                {similarity !== null && (
+                  <div className={`rounded-lg p-3 text-center text-sm font-semibold ${similarity >= 70 ? "bg-success/10 text-success" : "bg-destructive/10 text-destructive"}`}>
+                    Similarity: {similarity}% {similarity >= 70 ? "✓ Match" : "✗ No match"}
+                  </div>
+                )}
+                {capturedImage && <img src={capturedImage} className="w-full rounded-xl" alt="Captured" />}
+                <div className="flex gap-2">
+                  <Button className="flex-1 gap-1.5" onClick={captureAndCompare} disabled={verifying}>
+                    {verifying ? <Loader2 className="h-4 w-4 animate-spin" /> : <Camera className="h-4 w-4" />}
+                    {similarity !== null ? "Retry" : "Capture & Verify"}
+                  </Button>
+                  <Button variant="outline" onClick={closeVerification}>Cancel</Button>
+                </div>
+                {!verifyTarget.storedFace && (
+                  <p className="text-xs text-muted-foreground text-center">No reference face stored — will capture as verification reference</p>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

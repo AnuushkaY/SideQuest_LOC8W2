@@ -1,33 +1,24 @@
 // =============================================================================
-// ai.ts — Groq/Gemini API wrapper for AI-powered features
-// Uses VITE_GROQ_API_KEY environment variable.
-// All calls go through Groq's OpenAI-compatible chat completions endpoint.
+// ai.ts — Features 4 & 5: LinkedIn post gen + real AI scoring with PDF text
+// Groq API wrapper. Fetches actual README.md from GitHub.
+// Extracts text from PDF base64. Structured per-category scoring.
 // =============================================================================
 
-// Groq API endpoint (OpenAI-compatible)
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
 
-/** Get the API key from env — returns empty string if not set */
 function getApiKey(): string {
     return import.meta.env.VITE_GROQ_API_KEY || "";
 }
 
-/** Check if AI features are available */
 export function isAIAvailable(): boolean {
     return getApiKey().length > 0;
 }
-
-// ─── Generic chat completion ────────────────────────────────────────────────
 
 interface ChatMessage {
     role: "system" | "user" | "assistant";
     content: string;
 }
 
-/**
- * Send a chat completion request to Groq.
- * Uses llama-3.3-70b-versatile for best quality/speed tradeoff.
- */
 async function chatCompletion(messages: ChatMessage[], maxTokens = 1024): Promise<string> {
     const key = getApiKey();
     if (!key) throw new Error("Groq API key not configured. Set VITE_GROQ_API_KEY in .env.local");
@@ -48,42 +39,252 @@ async function chatCompletion(messages: ChatMessage[], maxTokens = 1024): Promis
 
     if (!res.ok) {
         const err = await res.json().catch(() => ({ error: { message: "Request failed" } }));
-        throw new Error(err.error?.message || "Groq API request failed");
+        throw new Error(err.error?.message || `Groq API error (${res.status})`);
     }
 
     const data = await res.json();
     return data.choices?.[0]?.message?.content || "";
 }
 
-// ─── PPT Evaluation ─────────────────────────────────────────────────────────
+// ─── Content Fetch Utilities ───────────────────────────────────────────────
+
+export type ContentFetchResult = {
+    content: string | null;
+    source: "readme" | "blocked" | "not_found" | "invalid_url";
+    error?: string;
+};
+
+/** Fetch README.md + code files from a public GitHub repo (Fix 4). */
+export async function fetchRepoContent(repoUrl: string): Promise<ContentFetchResult> {
+    if (!repoUrl || !repoUrl.includes("github.com")) {
+        return { content: null, source: "invalid_url", error: "Not a GitHub URL" };
+    }
+
+    try {
+        const url = new URL(repoUrl.trim());
+        const parts = url.pathname.replace(/^\//, "").replace(/\/$/, "").split("/");
+        if (parts.length < 2) {
+            return { content: null, source: "invalid_url", error: "Cannot determine user/repo from URL" };
+        }
+        const [user, repo] = parts;
+        const contentParts: string[] = [];
+
+        // 1. Fetch README
+        const branches = ["main", "master"];
+        const readmeNames = ["README.md", "readme.md", "Readme.md"];
+        let readmeFound = false;
+
+        for (const branch of branches) {
+            for (const file of readmeNames) {
+                const rawUrl = `https://raw.githubusercontent.com/${user}/${repo}/${branch}/${file}`;
+                try {
+                    const res = await fetch(rawUrl, { signal: AbortSignal.timeout(8000) });
+                    if (res.ok) {
+                        const text = await res.text();
+                        contentParts.push(`# README\n${text.slice(0, 2000)}`);
+                        readmeFound = true;
+                        break;
+                    }
+                } catch { /* try next */ }
+            }
+            if (readmeFound) break;
+        }
+
+        // 2. Fix 4: Fetch actual code files via GitHub API
+        const CODE_EXTENSIONS = [".py", ".js", ".ts", ".jsx", ".tsx", ".java", ".go", ".rs", ".cpp", ".c"];
+        const EXCLUDE_DIRS = ["node_modules", "build", "dist", ".next", "__pycache__", ".git", "vendor", "venv"];
+
+        try {
+            const apiUrl = `https://api.github.com/repos/${user}/${repo}/git/trees/main?recursive=1`;
+            const treeRes = await fetch(apiUrl, { signal: AbortSignal.timeout(10000) });
+            if (!treeRes.ok) {
+                // Try master branch
+                const masterUrl = `https://api.github.com/repos/${user}/${repo}/git/trees/master?recursive=1`;
+                const masterRes = await fetch(masterUrl, { signal: AbortSignal.timeout(10000) });
+                if (masterRes.ok) {
+                    const data = await masterRes.json();
+                    await fetchCodeFiles(data, user, repo, "master", CODE_EXTENSIONS, EXCLUDE_DIRS, contentParts);
+                }
+            } else {
+                const data = await treeRes.json();
+                await fetchCodeFiles(data, user, repo, "main", CODE_EXTENSIONS, EXCLUDE_DIRS, contentParts);
+            }
+        } catch { /* GitHub API may be rate-limited, continue with README */ }
+
+        if (contentParts.length === 0) {
+            return { content: null, source: "not_found", error: "README.md not found on main/master branch" };
+        }
+
+        return { content: contentParts.join("\n\n").slice(0, 6000), source: "readme" };
+    } catch (err: any) {
+        return { content: null, source: "blocked", error: err.message || "Fetch failed" };
+    }
+}
+
+/** Helper: fetch code files from GitHub tree (Fix 4) */
+async function fetchCodeFiles(
+    treeData: any, user: string, repo: string, branch: string,
+    extensions: string[], excludeDirs: string[], contentParts: string[]
+): Promise<void> {
+    const files = (treeData.tree || []).filter((f: any) => {
+        if (f.type !== "blob") return false;
+        const path = f.path as string;
+        if (excludeDirs.some((d) => path.includes(`${d}/`))) return false;
+        return extensions.some((ext) => path.endsWith(ext));
+    });
+
+    // Pick up to 5 most relevant files (prefer shorter paths = core files)
+    const sorted = files.sort((a: any, b: any) => (a.path as string).length - (b.path as string).length).slice(0, 5);
+
+    for (const file of sorted) {
+        try {
+            const rawUrl = `https://raw.githubusercontent.com/${user}/${repo}/${branch}/${file.path}`;
+            const res = await fetch(rawUrl, { signal: AbortSignal.timeout(5000) });
+            if (res.ok) {
+                const text = await res.text();
+                contentParts.push(`# File: ${file.path}\n${text.slice(0, 800)}`);
+            }
+        } catch { /* skip file */ }
+    }
+}
+
+/** Validate PPT link accessibility. */
+export async function validatePPTLink(pptUrl: string): Promise<ContentFetchResult> {
+    if (!pptUrl) return { content: null, source: "invalid_url" };
+
+    try {
+        await fetch(pptUrl, {
+            method: "HEAD",
+            signal: AbortSignal.timeout(5000),
+            mode: "no-cors",
+        });
+        return { content: "[Link is publicly accessible]", source: "readme" };
+    } catch {
+        return { content: null, source: "blocked", error: "PPT link is not publicly accessible" };
+    }
+}
+
+// ─── Feature 5: PDF Text Extraction ────────────────────────────────────────
+
+/**
+ * Extract readable text from a base64-encoded PDF.
+ * Uses a lightweight regex approach on the raw PDF binary since we can't
+ * load PDF.js in this minimal setup. Extracts text between BT/ET operators
+ * and parenthesized strings. Returns up to 3000 chars.
+ */
+export function extractPDFText(base64Data: string): string {
+    try {
+        // Strip data URL prefix
+        const raw = base64Data.includes(",") ? base64Data.split(",")[1] : base64Data;
+        const binary = atob(raw);
+
+        // Strategy 1: Extract text from parenthesized strings in content streams
+        const textMatches: string[] = [];
+        const regex = /\(([^)]{2,})\)/g;
+        let match;
+        while ((match = regex.exec(binary)) !== null) {
+            const text = match[1]
+                .replace(/\\n/g, "\n")
+                .replace(/\\r/g, "")
+                .replace(/\\\(/g, "(")
+                .replace(/\\\)/g, ")")
+                .replace(/\\\\/g, "\\");
+            // Filter out binary garbage
+            if (/^[\x20-\x7E\n\r\t]+$/.test(text) && text.length > 3) {
+                textMatches.push(text);
+            }
+        }
+
+        // Strategy 2: Also look for readable ASCII runs
+        const asciiRuns: string[] = [];
+        let current = "";
+        for (let i = 0; i < binary.length; i++) {
+            const c = binary.charCodeAt(i);
+            if (c >= 32 && c < 127) {
+                current += binary[i];
+            } else {
+                if (current.length > 20) asciiRuns.push(current);
+                current = "";
+            }
+        }
+        if (current.length > 20) asciiRuns.push(current);
+
+        // Combine and deduplicate
+        const allText = [...new Set([...textMatches, ...asciiRuns])].join(" ");
+
+        // Clean up PDF operators
+        const cleaned = allText
+            .replace(/\b(BT|ET|Tf|Td|Tj|TJ|cm|re|f|W|n|q|Q|gs|cs|sc|SCN|scn)\b/g, "")
+            .replace(/\s+/g, " ")
+            .trim();
+
+        return cleaned.slice(0, 3000) || "[No readable text extracted from PDF]";
+    } catch {
+        return "[PDF text extraction failed]";
+    }
+}
+
+// ─── Feature 5: Enhanced PPT Evaluation with Structured Scoring ────────────
 
 export interface PPTEvaluation {
     score: number;
     summary: string;
     strengths: string;
     weaknesses: string;
+    categories?: {
+        innovation: number;
+        technicalDepth: number;
+        feasibility: number;
+        clarity: number;
+    };
 }
 
 /**
- * Evaluate a PPT based on its name and link.
- * Since we can't read the actual PPT content, we analyze the title/context
- * and provide structured scoring guidance.
+ * Evaluate a submission using REAL fetched content.
+ * Feature 5: Now includes per-category scoring and accepts PDF text.
  */
 export async function evaluatePPT(
     pptName: string,
     pptLink: string,
-    teamName: string
+    teamName: string,
+    repoContent?: string | null,
+    pdfText?: string | null
 ): Promise<PPTEvaluation> {
+    const contentParts: string[] = [];
+
+    if (repoContent) {
+        contentParts.push(`\nREPOSITORY README CONTENT:\n${repoContent}`);
+    }
+    if (pdfText && pdfText !== "[No readable text extracted from PDF]" && pdfText !== "[PDF text extraction failed]") {
+        contentParts.push(`\nPDF PRESENTATION CONTENT:\n${pdfText}`);
+    }
+    if (contentParts.length === 0) {
+        contentParts.push("\n[No actual content available — evaluate based on submission metadata only. Score conservatively.]");
+    }
+
     const response = await chatCompletion([
         {
             role: "system",
-            content: `You are a hackathon judge AI. Evaluate the presentation based on the information provided.
+            content: `You are a hackathon judge AI. Evaluate the submission based on ACTUAL content provided.
+DO NOT guess or invent information not present in the content.
+Score based on these categories (each 0-100):
+- Innovation: novelty of the idea and approach
+- Technical Depth: complexity, architecture quality, tech stack
+- Feasibility: practicality, real-world applicability
+- Clarity: documentation, presentation quality, explanation
+
 Return your response as valid JSON with this exact structure:
 {
-  "score": <number 0-100>,
-  "summary": "<2-3 sentence summary>",
-  "strengths": "<bullet points of strengths>",
-  "weaknesses": "<bullet points of areas for improvement>"
+  "score": <overall score 0-100>,
+  "categories": {
+    "innovation": <0-100>,
+    "technicalDepth": <0-100>,
+    "feasibility": <0-100>,
+    "clarity": <0-100>
+  },
+  "summary": "<2-3 sentence objective summary>",
+  "strengths": "<bullet points of strengths based on actual content>",
+  "weaknesses": "<bullet points of weaknesses or missing information>"
 }
 Only return the JSON, no markdown code blocks.`,
         },
@@ -92,57 +293,89 @@ Only return the JSON, no markdown code blocks.`,
             content: `Evaluate this hackathon submission:
 Team: ${teamName}
 PPT Name: ${pptName}
-PPT Link: ${pptLink}
-Please provide a fair evaluation score and feedback.`,
+PPT Link: ${pptLink}${contentParts.join("")}`,
         },
     ]);
 
-    try {
-        // Try to parse JSON from the response
-        const cleaned = response.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
-        return JSON.parse(cleaned) as PPTEvaluation;
-    } catch {
-        // Fallback if JSON parsing fails
-        return {
-            score: 70,
-            summary: response.slice(0, 200),
-            strengths: "Could not parse structured response",
-            weaknesses: "AI response format error — try again",
-        };
+    // Fix 3: Robust JSON parsing with retry
+    let parsed: PPTEvaluation | null = null;
+    const parseJsonSafe = (text: string): PPTEvaluation | null => {
+        try {
+            // Strip markdown code fences
+            let cleaned = text.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
+            // Try to find JSON object in the response
+            const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+            if (jsonMatch) cleaned = jsonMatch[0];
+            const obj = JSON.parse(cleaned);
+            // Validate & coerce numeric fields
+            return {
+                score: Math.max(0, Math.min(100, Number(obj.score) || 50)),
+                categories: obj.categories ? {
+                    innovation: Math.max(0, Math.min(100, Number(obj.categories.innovation) || 50)),
+                    technicalDepth: Math.max(0, Math.min(100, Number(obj.categories.technicalDepth) || 50)),
+                    feasibility: Math.max(0, Math.min(100, Number(obj.categories.feasibility) || 50)),
+                    clarity: Math.max(0, Math.min(100, Number(obj.categories.clarity) || 50)),
+                } : undefined,
+                summary: String(obj.summary || "").slice(0, 500),
+                strengths: String(obj.strengths || "").slice(0, 500),
+                weaknesses: String(obj.weaknesses || "").slice(0, 500),
+            };
+        } catch { return null; }
+    };
+
+    parsed = parseJsonSafe(response);
+
+    // Fix 3: Retry once if parsing failed
+    if (!parsed) {
+        try {
+            const retryResponse = await chatCompletion([
+                { role: "system", content: "You previously returned an invalid JSON response. Return ONLY valid JSON with this structure: {\"score\": number, \"categories\": {\"innovation\": number, \"technicalDepth\": number, \"feasibility\": number, \"clarity\": number}, \"summary\": string, \"strengths\": string, \"weaknesses\": string}. No markdown, no explanation, ONLY the JSON object." },
+                { role: "user", content: `Previous response was: ${response.slice(0, 500)}\nPlease fix and return valid JSON only.` },
+            ]);
+            parsed = parseJsonSafe(retryResponse);
+        } catch { /* give up */ }
     }
+
+    // Final fallback — never show raw broken AI response
+    return parsed || {
+        score: 50,
+        summary: "AI evaluation completed but response could not be parsed. Please retry.",
+        strengths: "Unable to determine — retry evaluation",
+        weaknesses: "Unable to determine — retry evaluation",
+    };
 }
 
-// ─── Repo Question Chatbot ──────────────────────────────────────────────────
+// ─── Repo Question Chatbot ─────────────────────────────────────────────────
 
-/**
- * Ask a question about a GitHub repository.
- * The AI will provide analysis based on the repo URL and question context.
- */
 export async function chatWithRepo(
     repoUrl: string,
     question: string,
-    conversationHistory: ChatMessage[] = []
+    conversationHistory: ChatMessage[] = [],
+    repoContent?: string | null
 ): Promise<string> {
+    // Fix 4: context now includes actual code files, not just README
+    const repoContext = repoContent
+        ? `Repository content (README + code files):\n${repoContent}\n\nAnalyze the repository structure and actual code logic. Reference specific files and code when answering.`
+        : `Repository URL: ${repoUrl}\nNote: Repository content could not be fetched. Be explicit about this limitation.`;
+
+    // Fix 8: handle empty question gracefully
+    if (!question || !question.trim()) {
+        return "Please ask a specific question about the repository.";
+    }
+
     const messages: ChatMessage[] = [
         {
             role: "system",
-            content: `You are a technical code reviewer and hackathon judge assistant.
-You are reviewing the GitHub repository: ${repoUrl}
-Answer the judge's questions concisely and technically.
-Focus on code quality, architecture, innovation, and implementation quality.
-If you cannot access the repo directly, analyze based on the URL structure and the judge's questions.`,
+            content: `You are a technical code reviewer and hackathon judge assistant.\n${repoContext}`,
         },
         ...conversationHistory,
-        {
-            role: "user",
-            content: question,
-        },
+        { role: "user", content: question },
     ];
 
     return chatCompletion(messages, 800);
 }
 
-// ─── Project Snapshot Generation ────────────────────────────────────────────
+// ─── Project Snapshot Generation ──────────────────────────────────────────
 
 export interface SnapshotResult {
     summary: string;
@@ -150,34 +383,34 @@ export interface SnapshotResult {
     keyFeatures: string[];
 }
 
-/**
- * Generate a project snapshot combining PPT and repo information.
- * Results should be cached to avoid repeated API calls.
- */
 export async function generateProjectSnapshot(
     repoUrl: string,
     pptName: string,
-    teamName: string
+    teamName: string,
+    repoContent?: string | null
 ): Promise<SnapshotResult> {
+    const contentSection = repoContent
+        ? `\n\nREADME Content:\n${repoContent}`
+        : "";
+
     const response = await chatCompletion([
         {
             role: "system",
             content: `You are a hackathon project analyzer. Generate a concise project snapshot.
-Return your response as valid JSON with this exact structure:
+Return your response as valid JSON:
 {
   "summary": "<3-4 sentence project summary>",
   "techStack": ["tech1", "tech2", "tech3"],
   "keyFeatures": ["feature1", "feature2", "feature3"]
 }
+Base your analysis on the actual content provided, not guesses.
 Only return the JSON, no markdown code blocks.`,
         },
         {
             role: "user",
-            content: `Generate a project snapshot for:
-Team: ${teamName}
+            content: `Team: ${teamName}
 Repository: ${repoUrl}
-Presentation: ${pptName}
-Analyze the repo URL structure and presentation name to infer the project scope.`,
+Presentation: ${pptName}${contentSection}`,
         },
     ], 600);
 
@@ -193,30 +426,135 @@ Analyze the repo URL structure and presentation name to infer the project scope.
     }
 }
 
-// ─── Helpline Chatbot ───────────────────────────────────────────────────────
+// ─── Helpline Chatbot ─────────────────────────────────────────────────────
 
-/**
- * FAQ/support chatbot for the helpline section.
- */
 export async function helplineChat(
     question: string,
     conversationHistory: ChatMessage[] = []
 ): Promise<string> {
+    // Fix 6: Graceful empty input handling
+    if (!question || !question.trim()) {
+        return "Please type a question or describe your issue.";
+    }
+
     const messages: ChatMessage[] = [
         {
             role: "system",
             content: `You are a helpful hackathon support assistant. Answer questions about:
-- Registration process
-- PPT submission guidelines
-- QR code usage
-- Face verification
-- Team rules
+- Registration process and team member requirements
+- PPT submission guidelines and link formats
+- QR code generation and usage
+- Face verification process
+- Team rules (size, naming)
 - Technical issues
-Be concise, friendly, and helpful. If you don't know something, say so clearly.`,
+Be concise, friendly, and helpful.
+If the user explicitly says something like "create ticket", "open ticket", or "I need to file a complaint", respond with exactly:
+ACTION:CREATE_TICKET|<subject>|<category>
+where category is one of: Registration, PPT, Verification, Other
+Otherwise, NEVER use the ACTION:CREATE_TICKET format. Just answer normally.`,
         },
         ...conversationHistory,
         { role: "user", content: question },
     ];
 
-    return chatCompletion(messages, 500);
+    try {
+        const response = await chatCompletion(messages, 500);
+        return response || "I'm sorry, I couldn't process that. Please try again.";
+    } catch (err: any) {
+        return `Sorry, I'm having trouble connecting. Error: ${err?.message || "Unknown error"}`;
+    }
+}
+
+// ─── Feature 4: LinkedIn Post Generation ──────────────────────────────────
+
+export interface LinkedInPostInput {
+    eventName: string;
+    teamName: string;
+    position: string;     // Winner / Runner-Up / Finalist / Participant
+    techStack: string;
+    githubUrl: string;
+    college: string;
+    userName: string;
+    rank?: number;           // Fix 7: rank position
+    totalTeams?: number;     // Fix 7: total teams competing
+    projectName?: string;    // Fix 7: project/product name
+    problemStatement?: string; // Fix 7: what problem solved
+}
+
+/**
+ * Fix 7: Generate LinkedIn post with DISTINCT tone per role category.
+ * Winner → triumphant, Runner-Up → proud, Finalist → determined, Participant → grateful.
+ */
+export async function generateLinkedInPost(input: LinkedInPostInput): Promise<string> {
+    // Build role-specific instructions
+    const roleGuide: Record<string, string> = {
+        "Winner": `This person WON the hackathon! Use a TRIUMPHANT, celebratory tone.
+- Lead with the achievement (🥇 / 🏆)
+- Emphasize the journey from idea to winning solution
+- Mention standing out among ${input.totalTeams || "many"} teams
+- Highlight what made their approach unique
+- Inspire others to participate`,
+
+        "Runner-Up": `This person was RUNNER-UP. Use a PROUD but humble tone.
+- Lead with being 2nd out of ${input.totalTeams || "many"} teams (🥈)
+- Focus on the competitive spirit and close finish
+- Emphasize what they learned from the experience
+- Mention growth and near-victory motivation
+- Look forward to future events`,
+
+        "Finalist": `This person was a FINALIST. Use a DETERMINED, forward-looking tone.
+- Lead with making it to the finals (🏅)
+- Focus on the rigorous selection process survived
+- Emphasize technical skills demonstrated
+- Highlight networking and learning opportunities
+- Express determination for next time`,
+
+        "Participant": `This person PARTICIPATED. Use a GRATEFUL, learning-focused tone.
+- Lead with the experience and community (🎓)
+- Focus on skills learned and connections made
+- Emphasize the courage to compete
+- Highlight specific things they built or learned
+- Express excitement to continue growing`,
+    };
+
+    const positionKey = Object.keys(roleGuide).find((k) => input.position.toLowerCase().includes(k.toLowerCase())) || "Participant";
+
+    const response = await chatCompletion([
+        {
+            role: "system",
+            content: `You are a LinkedIn post writer for hackathon participants.
+
+${roleGuide[positionKey]}
+
+Include:
+- Appropriate emoji based on achievement level
+- What they built${input.projectName ? ` (project: ${input.projectName})` : ""}
+- Team mention
+- Tech stack if available
+- GitHub link if available
+- Relevant hashtags (#hackathon #coding #innovation etc.)
+- College/university if available
+${input.problemStatement ? `- Problem statement: ${input.problemStatement}` : ""}
+
+Keep it authentic, not overly formal. Around 150-250 words.
+Return ONLY the post text, no JSON or markdown.
+The tone must be distinctly different for each achievement level.`,
+        },
+        {
+            role: "user",
+            content: `Generate a LinkedIn post for:
+Name: ${input.userName}
+Event: ${input.eventName}
+Team: ${input.teamName}
+Position: ${input.position}${input.rank ? ` (Rank #${input.rank})` : ""}
+Total Teams: ${input.totalTeams || "Not specified"}
+Project: ${input.projectName || "Not specified"}
+Problem Statement: ${input.problemStatement || "Not specified"}
+Tech Stack: ${input.techStack || "Not specified"}
+GitHub: ${input.githubUrl || "Not available"}
+College: ${input.college || "Not specified"}`,
+        },
+    ], 600);
+
+    return response.trim();
 }

@@ -18,6 +18,7 @@ interface AuthContextType {
     password: string;
     name: string;
     role: UserRole;
+    phone_number?: string;
   }) => Promise<void>;
   logout: () => void;
 }
@@ -66,11 +67,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     password,
     name,
     role,
+    phone_number,
   }: {
     email: string;
     password: string;
     name: string;
     role: UserRole;
+    phone_number?: string;
   }) => {
     const res = await fetch(`${API}/signup/`, {
       method: "POST",
@@ -81,7 +84,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         email,
         password,
         role,
-        username: name, // required for Django
+        username: name,
+        ...(phone_number ? { phone_number } : {}),
       }),
     });
 
